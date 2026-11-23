@@ -50,6 +50,114 @@ int AstNodeDType::s_uniqueNum = 0;  // Warm - only as have space
 // }  Hot cache line
 
 uint64_t AstNode::s_editCntLast = 0;  // Cold, only for dumping
+
+#ifdef VL_DEBUG
+namespace {
+struct FrozenTemplate final {
+    V3Hash hash;
+    std::vector<V3Hash> children;
+};
+// Use registration order so the first fatal diagnostic is deterministic.
+std::vector<std::pair<const AstNodeModule*, FrozenTemplate>> s_frozenTemplates;
+
+// Hash owned operands, not dtypep() or other links into shared AST nodes.
+// Delimit operand slots so moving a list to another slot changes the signature.
+V3Hash templateHash(const AstNode* nodep, std::vector<V3Hash>* childrenp = nullptr) {
+    V3Hash hash{nodep->type().hash()};
+    // The root name is lifecycle metadata; nested node names are part of the body.
+    if (!childrenp) hash += V3Hash{nodep->name()};
+    for (const AstNode* listp : {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
+        unsigned count = 0;
+        for (const AstNode* childp = listp; childp; childp = childp->nextp()) {
+            const V3Hash childHash = templateHash(childp);
+            hash += childHash;
+            if (childrenp) childrenp->push_back(childHash);
+            ++count;
+        }
+        hash += V3Hash{count};
+    }
+    return hash;
+}
+
+bool templateWatch() {
+    static const char* const valuep = std::getenv("VL_TEMPLATE_WATCH");
+    return valuep && std::strcmp(valuep, "1") == 0;
+}
+
+FILE* templateWatchFile() {
+    static FILE* const filep = []() {
+        if (const char* const pathp = std::getenv("VL_TEMPLATE_WATCH_LOG")) {
+            if (FILE* const fp = std::fopen(pathp, "a")) return fp;
+            v3fatal("Cannot open VL_TEMPLATE_WATCH_LOG: " << pathp);
+        }
+        return stderr;
+    }();
+    return filep;
+}
+
+auto findFrozenTemplate(const AstNodeModule* modp) {
+    return std::find_if(s_frozenTemplates.begin(), s_frozenTemplates.end(),
+                        [modp](const auto& record) { return record.first == modp; });
+}
+}  // namespace
+
+void AstNode::frozenRegister(const AstNodeModule* modp) {
+    if (!v3Global.opt.debugTemplateProtect()) return;
+    if (findFrozenTemplate(modp) != s_frozenTemplates.end()) return;
+    std::vector<V3Hash> children;
+    const V3Hash hash = templateHash(modp, &children);
+    s_frozenTemplates.emplace_back(modp, FrozenTemplate{hash, std::move(children)});
+    if (templateWatch()) {
+        FILE* const fp = templateWatchFile();
+        std::fprintf(fp, "FPREG %s count=%zu\n", modp->prettyName().c_str(),
+                     s_frozenTemplates.size());
+        std::fflush(fp);
+    }
+}
+
+void AstNode::frozenVerify(const char* boundary) {
+    if (!v3Global.opt.debugTemplateProtect()) return;
+    if (s_frozenTemplates.empty() && templateWatch()) {
+        FILE* const fp = templateWatchFile();
+        std::fprintf(fp, "FPEMPTY boundary=%s (no templates registered)\n", boundary);
+        std::fflush(fp);
+    }
+    std::vector<V3Hash> children;
+    for (const auto& entry : s_frozenTemplates) {
+        const AstNodeModule* const modp = entry.first;
+        const FrozenTemplate& original = entry.second;
+        children.clear();
+        const V3Hash hash = templateHash(modp, &children);
+        if (hash == original.hash) continue;
+        // Report a direct child when possible, without retaining pointers into the signed body.
+        size_t index = 0;
+        while (index < children.size() && index < original.children.size()
+               && children[index] == original.children[index]) {
+            ++index;
+        }
+        std::string changed = "(operand layout changed)";
+        size_t current = 0;
+        for (const AstNode* listp : {modp->op1p(), modp->op2p(), modp->op3p(), modp->op4p()}) {
+            for (const AstNode* childp = listp; childp; childp = childp->nextp()) {
+                if (current++ == index) changed = childp->prettyTypeNameQ();
+            }
+        }
+        if (templateWatch()) {
+            FILE* const fp = templateWatchFile();
+            std::fprintf(fp, "FPCHANGE boundary=%s module=%s dead=%d tpl=%d child=%s old=%u new=%u\n",
+                         boundary, modp->prettyName().c_str(), static_cast<int>(modp->dead()),
+                         static_cast<int>(modp->parameterizedTemplate()), changed.c_str(),
+                         original.hash.value(), hash.value());
+            std::fflush(fp);
+        } else {
+            modp->v3fatalSrc("Protected template changed: " << modp->prettyName() << " before "
+                                                           << boundary << "; child " << changed);
+        }
+    }
+}
+
+void AstNode::frozenForget() { s_frozenTemplates.clear(); }
+#endif
 bool VNUser1InUse::s_userBusy = false;
 bool VNUser2InUse::s_userBusy = false;
 bool VNUser3InUse::s_userBusy = false;
@@ -1002,6 +1110,12 @@ void AstNode::purityCheck() {
 // Delete
 
 void AstNode::deleteNode() {
+#ifdef VL_DEBUG
+    if (!s_frozenTemplates.empty() && VN_IS(this, NodeModule)) {
+        const auto it = findFrozenTemplate(VN_AS(this, NodeModule));
+        if (it != s_frozenTemplates.end()) s_frozenTemplates.erase(it);
+    }
+#endif
     // private: Delete single node. Publicly call deleteTree() instead.
     UASSERT(!m_backp, "Delete called on node with backlink still set");
     editCountInc();

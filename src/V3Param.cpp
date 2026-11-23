@@ -1007,6 +1007,9 @@ class ParamProcessor final {
         // Deep clone of new module
         // Note all module internal variables will be re-linked to the new modules by clone
         // However links outside the module (like on the upper cells) will not.
+#ifdef VL_DEBUG
+        AstNode::frozenRegister(srcModp->user3p() ? VN_AS(srcModp->user3p(), NodeModule) : srcModp);
+#endif
         AstNodeModule* newModp;
         if (srcModp->user3p()) {
             newModp = VN_CAST(srcModp->user3p()->cloneTree(false), NodeModule);
@@ -2151,6 +2154,10 @@ class ParamProcessor final {
             // user3p will also be used to check if the default instance is used.
             if (!srcModp->user3p() && (VN_IS(srcModp, Class) || VN_IS(srcModp, Iface))) {
                 AstNodeModule* nodeCopyp = srcModp->cloneTree(false);
+#ifdef VL_DEBUG
+                // The preserved copy, not the default instance, is the template from here on.
+                AstNode::frozenRegister(nodeCopyp);
+#endif
                 // It is a temporary copy of the original class node, stored in order to create
                 // another instances. It is needed only during class instantiation.
                 UINFO(8, "    Created clone " << nodeCopyp);
@@ -4150,6 +4157,10 @@ public:
                 }
             });
         });
+#ifdef VL_DEBUG
+        // Check classes and temporary template copies before the deferred deletions run.
+        AstNode::frozenVerify("param");
+#endif
     }
     ~ParamTop() = default;
     VL_UNCOPYABLE(ParamTop);

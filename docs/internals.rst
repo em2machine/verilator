@@ -42,6 +42,23 @@ The main flow of Verilator can be followed by reading the Verilator.cpp
 
 #. Parameters are resolved, and the design is elaborated.
 
+   ``--debug-template-protect`` (debug executable only, off by default)
+   fingerprints each specialization source once. For a saved definition used
+   by the default-instance path, it signs the saved copy when it is created.
+   Elaboration checkpoints compare the type, names and ordered operand tree
+   against that original signature. The root name, non-operand links (including
+   shared data types), and flags not represented in the tree are not covered.
+   Parameter processing checks before deleting temporary class templates;
+   monitoring ends just before the dead-module pass.
+
+   A mismatch is an internal error. With ``VL_TEMPLATE_WATCH=1``, the check
+   logs registrations, empty checkpoints and mismatches instead of stopping.
+   Set ``VL_TEMPLATE_WATCH_LOG`` to append those records to a file rather than
+   standard error. Watch mode never updates the signature: the same mismatch
+   can be reported at multiple checkpoints. The current default-instance path
+   can still edit a signed definition in place; the checker reports those
+   edits without changing specialization behavior.
+
 #. Verilator then performs additional edits and optimizations on the
    hierarchical design. This includes coverage, assertions, X elimination,
    inlining, constant propagation, and dead code elimination.

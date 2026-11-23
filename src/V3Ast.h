@@ -542,6 +542,12 @@ public:
     // cppcheck-suppress functionConst
     static void debugTreeChange(const AstNode* nodep, const char* prefix, int lineno, bool next);
 
+#ifdef VL_DEBUG
+    static void frozenRegister(const AstNodeModule* modp);
+    static void frozenVerify(const char* boundary);
+    static void frozenForget();
+#endif
+
 protected:
     // CONSTRUCTORS
     AstNode(VNType t, FileLine* fl);
