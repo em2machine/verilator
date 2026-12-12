@@ -20,6 +20,7 @@
 #include "V3File.h"
 #ifdef VL_ASAN_WRITES
 #include "V3HashTable.h"
+#include "V3Param.h"
 #endif
 #include "V3LanguageWords.h"
 
@@ -48,7 +49,7 @@ uint32_t VNUser1InUse::s_userCntGbl = 0;  // Hot, leave adjacent
 uint32_t VNUser2InUse::s_userCntGbl = 0;  // Hot, leave adjacent
 uint32_t VNUser3InUse::s_userCntGbl = 0;  // Hot, leave adjacent
 uint32_t VNUser4InUse::s_userCntGbl = 0;  // Hot, leave adjacent
-uint32_t AstNode::s_cloneCntGbl = 0;
+uint32_t AstNode::s_cloneCntGbl = 0;  // Warm - only as have space
 int AstNodeDType::s_uniqueNum = 0;  // Warm - only as have space
 // }  Hot cache line
 
@@ -1055,6 +1056,10 @@ void AstNode::deleteNode() {
         !v3Global.opt.debugLeak()
 #endif
     ) {
+#ifdef VL_ASAN_WRITES
+        // A recovering sanitizer may reach this delete. Never unpoison freed storage at unlock.
+        V3Param::forgetLockedNode(this);
+#endif
         delete this;
     }
     // Else leak massively, so each pointer is unique

@@ -498,7 +498,7 @@ class AstNode VL_NOT_FINAL {
     static uint64_t s_editCntGbl;  // Global edit counter
     static uint64_t s_editCntLast;  // Last committed value of global edit counter
 
-    AstNode* m_clonep = nullptr;  // Clone link for m_cloneCnt (backlink only in writes-only ASan)
+    AstNode* m_clonep = nullptr;  // Last clone or source; source only in VL_ASAN_WRITES
     static uint32_t s_cloneCntGbl;  // Generation of the most recent cloneTree()
 
     // This member ordering both allows 64 bit alignment and puts associated data together
@@ -991,6 +991,7 @@ public:
     void cloneRelinkNode() { cloneRelink(); }
 
     // METHODS - Iterate on a tree
+    // Not const: ordinary builds record the forward clone link on the source.
     AstNode* cloneTree(bool cloneNextLink, bool needPure = false);
     AstNode* cloneTreePure(bool cloneNextLink) { return cloneTree(cloneNextLink, true); }
     bool gateTree() { return gateTreeIter(); }  // Is tree isGateOptimizable?
