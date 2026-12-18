@@ -86,7 +86,28 @@ module t;
     end
   endcase
 
+  // Forward references must bind to the class in the selected block or iteration.
+  if (1) begin : selected
+    localparam int X = Local#(4)::VAL;
+    class Local #(
+        int P = 1
+    );
+      localparam int VAL = P;
+    endclass
+  end
+  for (genvar i = 0; i < 2; ++i) begin : repeated
+    localparam int X = Local#(7 + i)::VAL;
+    class Local #(
+        int P = 1
+    );
+      localparam int VAL = P;
+    endclass
+  end
+
   initial begin
+    `checkh(selected.X, 4);
+    `checkh(repeated[0].X, 7);
+    `checkh(repeated[1].X, 8);
     `checkh(C#(3)::b, 32'd3);
     `checkh(P::cfg#(12)::width, 32'd12);
     $write("*-* All Finished *-*\n");

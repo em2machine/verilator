@@ -182,6 +182,10 @@ class UnrollGenVisitor final : public VNDeleter {
                 if (varp && varp->name() == m_forVarp->name()) indexParamp = varp;
             }
             UASSERT_OBJ(indexParamp, nodep, "Generate block without localparam of loop index");
+            // AstPin normally keeps external formals. A class declared in the body,
+            // however, has a distinct set of formals in each iteration.
+            const bool clonesClasses
+                = stmtsp->existsAndNext([](const AstClass* classp) { return classp->hasGParam(); });
             size_t iterCount = 0;
             const size_t iterLimit = v3Global.opt.unrollLimit();
             while (true) {
@@ -204,6 +208,9 @@ class UnrollGenVisitor final : public VNDeleter {
                     // Replace iterator values with constant
                     AstNode* oneloopp = stmtsp->cloneTree(true);
                     AstVar* const paramp = indexParamp->clonep();
+                    if (clonesClasses) {
+                        oneloopp->foreachAndNext([](AstPin* pinp) { pinp->cloneRelinkGen(); });
+                    }
                     AstConst* varValuep = new AstConst{nodep->fileline(), loopValue};
                     if (oneloopp) {
                         // Iteration requires a back, so put under temporary node

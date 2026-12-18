@@ -1541,6 +1541,7 @@ class LinkDotFindVisitor final : public VNVisitor {
     }
 
     void visit(AstClass* nodep) override {  // FindVisitor::
+        if (nodep->dead()) return;
         UASSERT_OBJ(m_curSymp, nodep, "Class not under module/package/$unit");
         UINFO(8, "   " << nodep);
         VL_RESTORER_COPY(m_scope);
@@ -1557,9 +1558,8 @@ class LinkDotFindVisitor final : public VNVisitor {
             VSymEnt* const upperSymp = m_curSymp;
             m_scope = m_scope + "." + nodep->name();
             m_classOrPackagep = nodep;
-            // A template V3Param kept after an error must not hide its default clone.
-            m_curSymp = m_modSymp = m_statep->insertBlock(
-                upperSymp, nodep->dead() ? "" : nodep->name(), nodep, m_classOrPackagep);
+            m_curSymp = m_modSymp
+                = m_statep->insertBlock(upperSymp, nodep->name(), nodep, m_classOrPackagep);
             m_statep->insertMap(m_curSymp, m_scope);
             UINFO(9, "New module scope " << m_curSymp);
             //
@@ -4502,6 +4502,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
         VL_RESTORER_CLEAR(m_usedPins);
         VL_RESTORER_CLEAR(m_usedDefParamPins);
         UASSERT_OBJ(nodep->classp(), nodep, "ClassRef has unlinked class");
+        // A failed specialization (e.g. recursion limit) has no live symbol table.
+        if (nodep->classp()->dead() && V3Error::errorCount()) return;
         UASSERT_OBJ(m_statep->forPrimary() || !nodep->paramsp() || V3Error::errorCount(), nodep,
                     "class reference parameter not removed by V3Param");
         VL_RESTORER(m_pinSymp);
@@ -4737,7 +4739,9 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     = VN_CAST(nodep->lhsp(), ClassOrPackageRef)) {
                     if (AstNode* const classOrPackageNodep
                         = classOrPackageRefp->classOrPackageSkipp()) {
-                        m_ds.m_dotSymp = m_statep->getNodeSym(classOrPackageNodep);
+                        if (!m_ds.m_dotErr) {
+                            m_ds.m_dotSymp = m_statep->getNodeSym(classOrPackageNodep);
+                        }
                     }
                 }
                 UINFO(8, indent() << "iter.ldone " << m_ds.ascii() << " " << nodep);
@@ -5589,6 +5593,14 @@ class LinkDotResolveVisitor final : public VNVisitor {
         UINFO(9, indent() << m_ds.ascii());
         VL_RESTORER_CLEAR(m_usedPins);
         VL_RESTORER_CLEAR(m_usedDefParamPins);
+        // A failed specialization can retain its pins but has no live symbol table.
+        if (V3Error::errorCount()) {
+            const AstNodeModule* const modp = nodep->classOrPackageSkipp();
+            if (modp && modp->dead()) {
+                m_ds.m_dotErr = true;
+                return;
+            }
+        }
         UASSERT_OBJ(m_statep->forPrimary() || !nodep->paramsp(), nodep,
                     "class reference parameter not removed by V3Param");
 
@@ -6763,7 +6775,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
         }
     }
     void visit(AstClass* nodep) override {
-        if (nodep->user3SetOnce()) return;
+        if (nodep->dead() || nodep->user3SetOnce()) return;
         LINKDOT_VISIT_START();
         UINFO(5, indent() << "visit " << nodep);
         checkNoDot(nodep);
