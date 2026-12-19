@@ -184,8 +184,8 @@ class UnrollGenVisitor final : public VNDeleter {
             UASSERT_OBJ(indexParamp, nodep, "Generate block without localparam of loop index");
             // AstPin normally keeps external formals. A class declared in the body,
             // however, has a distinct set of formals in each iteration.
-            const bool clonesClasses
-                = stmtsp->existsAndNext([](const AstClass* classp) { return classp->hasGParam(); });
+            const bool clonesClasses = stmtsp->existsAndNext(
+                [](const AstClass* classp) { return classp->hasGParam(); });
             size_t iterCount = 0;
             const size_t iterLimit = v3Global.opt.unrollLimit();
             while (true) {

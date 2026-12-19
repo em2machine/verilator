@@ -1422,9 +1422,13 @@ class LinkDotFindVisitor final : public VNVisitor {
                         }
                     }
                     if (!ifacep) continue;
-                    AstCell* const cellp = new AstCell{
-                        nodep->fileline(), nodep->fileline(), modp->name() + "__02E" + varp->name(),
-                        ifacep->name(), nullptr, nullptr, nullptr};
+                    AstCell* const cellp = new AstCell{nodep->fileline(),
+                                                       nodep->fileline(),
+                                                       modp->name() + "__02E" + varp->name(),
+                                                       ifacep->name(),
+                                                       nullptr,
+                                                       nullptr,
+                                                       nullptr};
                     cellp->modp(ifacep);
                     m_curSymp = m_modSymp = m_statep->insertTopIface(cellp, m_scope);
                     iterate(cellp);

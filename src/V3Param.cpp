@@ -1696,7 +1696,8 @@ private:
             ClassRefDType);
         bool match = false;
         if (origClonep) {
-            match = classRefDeparam(origClonep, origClassRefp->classp()) == exprClassRefp->classp();
+            match
+                = classRefDeparam(origClonep, origClassRefp->classp()) == exprClassRefp->classp();
             VL_DO_DANGLING(origClonep->deleteTree(), origClonep);
         }
         m_defaultCloneInProgress.erase(origClassRefp->classp());
@@ -2329,7 +2330,8 @@ private:
 
         // Specialization names are assembled in pin order. Keep equivalent
         // requests identical even when one spells out a dependent default.
-        AstPin* nextp = classOrPackageRefp ? classOrPackageRefp->paramsp() : classRefDTypep->paramsp();
+        AstPin* nextp
+            = classOrPackageRefp ? classOrPackageRefp->paramsp() : classRefDTypep->paramsp();
         for (const AstNode* const formalp : formalps) {
             if (!nextp) break;
             const auto it = bindings.find(formalp);
@@ -2477,11 +2479,11 @@ private:
         return newModp;
     }
 
-    AstNodeModule* cellDeparam(AstCell* nodep, AstNodeModule* srcModp, const string& instanceName) {
+    AstNodeModule* cellDeparam(AstCell* nodep, AstNodeModule* srcModp,
+                               const string& instanceName) {
         // Must always clone __Vrcm (recursive modules)
-        AstNodeModule* const newModp
-            = nodeDeparamCommon(nodep, srcModp, nodep->paramsp(), nodep->pinsp(),
-                                nodep->recursive(), instanceName);
+        AstNodeModule* const newModp = nodeDeparamCommon(
+            nodep, srcModp, nodep->paramsp(), nodep->pinsp(), nodep->recursive(), instanceName);
         if (!newModp) return nullptr;
         nodep->modp(newModp);  // Might be unchanged if not cloned (newModp == srcModp)
         nodep->modName(newModp->name());
@@ -2838,7 +2840,8 @@ public:
             if (pinp->paramPath().empty()) continue;
             if (instanceName.empty()) instanceName = parentPath + "." + cellp->name();
             if (!pinp->exprp()) {
-                const auto it = m_defparamValues.find(defparamPath(instanceName) + "." + pinp->name());
+                const auto it
+                    = m_defparamValues.find(defparamPath(instanceName) + "." + pinp->name());
                 if (it != m_defparamValues.end()) {
                     pinp->exprp(it->second->cloneTree(false));
                     continue;
@@ -2950,8 +2953,8 @@ public:
 
     void detachTemplate(AstNodeModule* modp) {
         if (AstClass* const classp = VN_CAST(modp, Class)) {
-            m_classTemplates.emplace(classp,
-                                     ClassTemplate{classp->aboveLoopp(), classp->dtypeNameScope()});
+            m_classTemplates.emplace(
+                classp, ClassTemplate{classp->aboveLoopp(), classp->dtypeNameScope()});
         }
         modp->parameterizedTemplate(true);
         modp->unlinkFrBack();
@@ -3212,8 +3215,7 @@ public:
         iterateChildren(nodep);
         // Redirect a reference to a class template's type parameter to its default clone
         if (AstParamTypeDType* const paramtypep = VN_CAST(nodep->refDTypep(), ParamTypeDType)) {
-            if (AstParamTypeDType* const newp
-                = m_processor.defaultCloneMember(paramtypep)) {
+            if (AstParamTypeDType* const newp = m_processor.defaultCloneMember(paramtypep)) {
                 nodep->refDTypep(newp);
                 nodep->classOrPackagep(VN_AS(newp->aboveLoopp(), Class));
             }
@@ -3513,9 +3515,8 @@ class ParamVisitor final : public VNVisitor {
                 bool isIfaceRef = false;
                 if (refp->varp() && refp->varp()->isIfaceParam()) {
                     const string refname = getRefBaseName(refp);
-                    isIfaceRef
-                        = !refname.empty()
-                          && (m_ifacePortNames.count(refname) || localIfaceCell(refname));
+                    isIfaceRef = !refname.empty()
+                                 && (m_ifacePortNames.count(refname) || localIfaceCell(refname));
                 }
                 if (!isIfaceRef && !underTypeQuery) {
                     refp->v3warn(HIERPARAM, "Parameter values cannot use hierarchical values"
@@ -3562,9 +3563,8 @@ class ParamVisitor final : public VNVisitor {
             m_processor.applyDefparams(cellp, path);
             if (cellp->paramsp()) {
                 m_bindingCellps.push_back(cellp);
-                cellp->paramsp()->foreachAndNext([&](AstVarXRef* refp) {
-                    bindPinMember(refp, parentp);
-                });
+                cellp->paramsp()->foreachAndNext(
+                    [&](AstVarXRef* refp) { bindPinMember(refp, parentp); });
                 m_bindingCellps.pop_back();
             }
         }
@@ -3599,12 +3599,13 @@ class ParamVisitor final : public VNVisitor {
             const string name = path.substr(start, dot - start);
             AstCell* const cellp = findDirectCell(parentp, name);
             // Interface ports and indexed instances need the general path lookup.
-            AstNodeModule* childp = cellp ? cellp->modp()
-                                          : V3LinkDotIfaceCapture::followCellPath(parentp, name);
+            AstNodeModule* childp
+                = cellp ? cellp->modp() : V3LinkDotIfaceCapture::followCellPath(parentp, name);
             if (childp && childp->parameterizedTemplate() && cellp) {
                 if (std::find(m_bindingCellps.begin(), m_bindingCellps.end(), cellp)
                         != m_bindingCellps.end()
-                    || !readyForEarlyBinding(cellp)) return nullptr;
+                    || !readyForEarlyBinding(cellp))
+                    return nullptr;
                 childp = ensureSpecialized(cellp, childp, parentp, parentp->someInstanceName());
             }
             if (!childp || childp->parameterizedTemplate()) return nullptr;
@@ -3653,18 +3654,17 @@ class ParamVisitor final : public VNVisitor {
     void specializeNestedIfaceCells(AstNodeModule* ifaceModp) {
         for (AstNode* stmtp = ifaceModp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
             AstCell* const cellp = VN_CAST(stmtp, Cell);
-            if (!cellp || !VN_IS(cellp->modp(), Iface) || !cellp->modp()->parameterizedTemplate()) {
+            if (!cellp || !VN_IS(cellp->modp(), Iface)
+                || !cellp->modp()->parameterizedTemplate()) {
                 continue;
             }
             // A sibling can connect to an element before this interface's queue turn.
             // Expand first; never consume the pins on the unsplit array.
-            if (isUnexpandedArray(cellp)) {
-                stmtp = expandCellArray(cellp);
-            }
+            if (isUnexpandedArray(cellp)) { stmtp = expandCellArray(cellp); }
             AstCell* const elementp = VN_AS(stmtp, Cell);
             if (!readyForEarlyBinding(elementp)) continue;
-            AstNodeModule* const livep = ensureSpecialized(
-                elementp, elementp->modp(), ifaceModp, ifaceModp->someInstanceName());
+            AstNodeModule* const livep = ensureSpecialized(elementp, elementp->modp(), ifaceModp,
+                                                           ifaceModp->someInstanceName());
             if (!livep) continue;
             // A sibling may need the nested types before the queue reaches this interface.
             for (AstNode* const sp : livep->stmtspList()) {
@@ -3853,7 +3853,8 @@ class ParamVisitor final : public VNVisitor {
         for (AstRange* rangep = nodep->rangep(); rangep; rangep = VN_AS(rangep->nextp(), Range)) {
             rangep = VN_AS(V3Width::widthParamsEdit(rangep), Range);
         }
-        AstVar* const ifaceVarp = VN_IS(nodep->modp(), Iface) ? VN_AS(nodep->nextp(), Var) : nullptr;
+        AstVar* const ifaceVarp
+            = VN_IS(nodep->modp(), Iface) ? VN_AS(nodep->nextp(), Var) : nullptr;
         UASSERT_OBJ(!ifaceVarp || ifaceVarp->name() == nodep->name() + "__Viftop", nodep,
                     "No __Viftop variable for interface array");
         expandCellArrayDimensions(nodep, ifaceVarp, nodep->rangep(), "", 0);
@@ -3944,8 +3945,9 @@ class ParamVisitor final : public VNVisitor {
         AstIfaceRefDType* const ifacerefp = VN_CAST(ifaceVarp->subDTypep(), IfaceRefDType);
         if (VL_UNCOVERABLE(!ifacerefp || !ifacerefp->ifacep())) return nullptr;
 
-        AstNodeModule* const livep = ensureSpecialized(
-            ifacerefp, ifacerefp->ifacep(), m_modp, m_modp->someInstanceName() + m_generateHierName);
+        AstNodeModule* const livep
+            = ensureSpecialized(ifacerefp, ifacerefp->ifacep(), m_modp,
+                                m_modp->someInstanceName() + m_generateHierName);
         if (!livep) return nullptr;
         const auto& ifaceVars = ifaceParams(livep);
         const auto targetVarIt = ifaceVars.find(rhsp->name());
@@ -4006,7 +4008,8 @@ class ParamVisitor final : public VNVisitor {
                             return true;
                         }
                         return inTemplate(varp);
-                    })) return;
+                    }))
+                    return;
                 // Defer if value has any unresolved Dot, or references a deferred lparam
                 const bool hasDot = nodep->valuep()->exists([](AstDot*) { return true; });
                 bool refsDeferred = false;
@@ -4081,7 +4084,8 @@ class ParamVisitor final : public VNVisitor {
     // its member references before a type query in a generate condition.
     void bindTopIfaceMember(AstVarXRef* refp) {
         if (!m_modp->isTop() || !refp->varp() || refp->dotted().empty()
-            || refp->dotted().find('.') != string::npos) return;
+            || refp->dotted().find('.') != string::npos)
+            return;
         const auto& ports = modIfaceRefs();
         if (ports.empty()) return;
         const auto it = ports.find(AstNode::nameNoArray(refp->dotted()));
@@ -4111,10 +4115,11 @@ class ParamVisitor final : public VNVisitor {
                     AstIfaceRefDType* const ifacerefp
                         = VN_CAST(varp->subDTypep()->elemDTypep(), IfaceRefDType);
                     if (!ifacerefp || ifacerefp->cellp() || !ifacerefp->ifacep()
-                        || dotted != varp->name()) continue;
-                    AstNodeModule* const livep = ensureSpecialized(
-                        ifacerefp, ifacerefp->ifacep(), m_modp,
-                        m_modp->someInstanceName() + m_generateHierName);
+                        || dotted != varp->name())
+                        continue;
+                    AstNodeModule* const livep
+                        = ensureSpecialized(ifacerefp, ifacerefp->ifacep(), m_modp,
+                                            m_modp->someInstanceName() + m_generateHierName);
                     if (bindIfaceMember(nodep, livep)) return;
                 }
             }
@@ -4154,7 +4159,8 @@ class ParamVisitor final : public VNVisitor {
     bool bindSelectorEnum(AstEnumItemRef* refp) {
         if (!refp->itemp() || refp->dotted().empty()) return true;
         if (AstCell* const cellp = findDirectCell(m_modp, refp->dotted())) {
-            if (cellp->modp()->parameterizedTemplate() && !readyForEarlyBinding(cellp)) return false;
+            if (cellp->modp()->parameterizedTemplate() && !readyForEarlyBinding(cellp))
+                return false;
             AstNodeModule* const livep
                 = ensureSpecialized(cellp, cellp->modp(), m_modp, m_modp->someInstanceName());
             if (livep) m_processor.relinkEnumItem(refp, livep);
@@ -4502,10 +4508,10 @@ class ParamTop final {
         const VNUser1InUse user1InUse;
         for (AstNodeModule* const modp : modps) fixLevel(modp);
 
-        std::stable_sort(modps.begin(), modps.end(), [](const AstNodeModule* ap,
-                                                        const AstNodeModule* bp) {
-            return ap->level() < bp->level();
-        });
+        std::stable_sort(modps.begin(), modps.end(),
+                         [](const AstNodeModule* ap, const AstNodeModule* bp) {
+                             return ap->level() < bp->level();
+                         });
 
         // Re-insert modules
         for (AstNodeModule* const modp : modps) netlistp->addModulesp(modp);
