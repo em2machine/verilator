@@ -324,8 +324,67 @@ static bool elaboratesOnClones(const AstNodeModule* modp) {
     return VN_IS(modp, Module) || VN_IS(modp, Iface);
 }
 
+static bool inTemplate(AstNode* nodep) {
+    const AstNodeModule* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(nodep);
+    return ownerp && ownerp->parameterizedTemplate();
+}
+
 #ifdef VL_ASAN_WRITES
-static void lockTemplate(const AstNodeModule* modp);
+// With --debug-template-protect, trap writes to the original AST node bodies
+// while their clones are elaborated.
+// This does not cover separately allocated member storage or shared types outside the tree.
+class ParamTemplateLock final {
+    // STATE
+    std::unordered_map<const AstNode*, size_t> m_nodes;  // Live locked nodes and their sizes
+    static thread_local ParamTemplateLock* t_activep;  // Lock owned by this elaboration
+
+public:
+    static void forget(const AstNode* nodep) {
+        if (t_activep) t_activep->m_nodes.erase(nodep);
+    }
+    static void lockDefinition(const AstNodeModule* modp) {
+        if (t_activep && !modp->dead()) t_activep->lockTree(modp);
+    }
+    // Lock 'nodep' and every node below it
+    void lockTree(const AstNode* nodep) {
+        if (!v3Global.opt.debugTemplateProtect()) return;
+        UASSERT_STATIC(!t_activep || t_activep == this, "Overlapping template locks");
+        t_activep = this;
+        if (m_nodes.count(nodep)) return;  // Already covered by an enclosing template
+        nodep->foreach([this](const AstNode* np) {
+            const size_t size = VNType::typeInfo(np->type()).m_sizeof;
+            m_nodes.emplace(np, size);
+            ASAN_POISON_MEMORY_REGION(np, size);
+        });
+    }
+    // Unlock, as retiring the templates comes next
+    void unlock() {
+        for (const auto& it : m_nodes) ASAN_UNPOISON_MEMORY_REGION(it.first, it.second);
+        m_nodes.clear();
+        if (t_activep == this) t_activep = nullptr;
+    }
+    ~ParamTemplateLock() { unlock(); }
+    VL_UNCOPYABLE(ParamTemplateLock);
+    ParamTemplateLock() {
+        if (v3Global.opt.debugTemplateProtect()) {
+            UASSERT_STATIC(!t_activep, "Overlapping template locks");
+            t_activep = this;
+        }
+    }
+};
+
+thread_local ParamTemplateLock* ParamTemplateLock::t_activep = nullptr;
+
+void V3Param::forgetLockedNode(const AstNode* nodep) { ParamTemplateLock::forget(nodep); }
+#else
+class ParamTemplateLock final {
+public:
+    static void lockDefinition(const AstNodeModule*) {}
+    void lockTree(const AstNode*) {}
+    void unlock() {}
+    VL_UNCOPYABLE(ParamTemplateLock);
+    ParamTemplateLock() = default;
+};
 #endif
 
 class ParamProcessor final {
@@ -375,13 +434,15 @@ class ParamProcessor final {
     // Database to get lib-create wrapper that matches parameters in hierarchical Verilation
     ParameterizedHierBlocks m_hierBlocks;
     // A later template cannot be linked onto a list whose endpoints are already locked.
-    std::vector<AstNodeModule*> m_templates;  // Detached definitions in discovery order
+    std::vector<AstNodeModule*> m_templateps;  // Detached definitions in discovery order
     struct ClassTemplate final {
         AstNode* const m_parentp;  // Live scope receiving specializations
         const string m_scope;  // Qualified prefix before detachment
         AstClass* m_defaultp = nullptr;  // Default specialization, if requested
     };
+    // Detached class -> lexical scope and default specialization
     std::unordered_map<const AstClass*, ClassTemplate> m_classTemplates;
+    std::unordered_map<const AstNode*, int> m_smallNames;  // Formal -> short name index
     // Default parameter values key:parameter name, value:default value (can be nullptr)
     using DefaultValueMap = std::map<std::string, AstNode*>;
     // Default parameter values of hierarchical blocks
@@ -408,9 +469,6 @@ class ParamProcessor final {
     std::unordered_set<const AstNode*> m_inheritBaseps;  // Bases specialized for a lookup
 
     // METHODS
-
-    // Short specialization names belong to this elaboration, not the template's formals.
-    std::unordered_map<const AstNode*, int> m_smallNames;
 
     void makeSmallNames(const AstNodeModule* modp) {
         int usedLetter[256] = {};
@@ -1073,10 +1131,10 @@ private:
     // Repair cloned pin bindings and invalidate links into conditional generate branches.
     class PostCloneVisitor final : public VNVisitor {
         const AstNodeModule* const m_rootp;  // module being cloned
-        CloneMap& m_cloneMap;
+        CloneMap& m_cloneMap;  // Template members needed for hierarchical lookup
         void visit(AstEnumItem* nodep) override {
             // A hierarchical enum in an array selector is needed before LinkDot runs again.
-            m_cloneMap.emplace(nodep->clonep(), nodep);
+            if (!VN_IS(m_rootp, Class)) m_cloneMap.emplace(nodep->clonep(), nodep);
             iterateChildren(nodep);
         }
 
@@ -1170,10 +1228,8 @@ private:
         // However links outside the module (like on the upper cells) will not.
         AstNodeModule* const newModp = srcModp->cloneTree(false);
         V3Stats::addStatSum("Param, Specializations cloned", 1);
-        // AstPin normally retains links to external module formals across cloning. For a cloned
-        // module nodes, relink parameter pins whose formals were cloned with that module node
-        // while clonep() is still valid, so nested parameterized classes link to original
-        // module node's parameter formals.
+        // While clonep() is valid, relink nested pins, record enum items and unlink
+        // references into generate branches that may be discarded.
         CloneMap members;
         PostCloneVisitor::apply(newModp, members);
 
@@ -1554,7 +1610,7 @@ private:
     // to the caller; only declared defaults need recursive substitution. A null
     // binding means a sibling type pin is not ready in this fixed-point iteration.
     static AstNode* copyDefault(AstNode* sourcep, const AstNodeModule* ownerp,
-                                const ParamBindings& bindings, std::vector<AstNode*>& active) {
+                                const ParamBindings& bindings, std::vector<AstNode*>& activeps) {
         AstNode* resultp = cloneFragment(sourcep);
         std::vector<std::pair<AstNode*, AstNode*>> refs;
         resultp->foreach([&](AstNode* np) {
@@ -1577,7 +1633,7 @@ private:
                 if (binding->second && binding->second->exprp()) {
                     replacementp = cloneFragment(binding->second->exprp());
                 }
-            } else if (std::find(active.begin(), active.end(), formalp) == active.end()) {
+            } else if (std::find(activeps.begin(), activeps.end(), formalp) == activeps.end()) {
                 AstNode* defaultp = nullptr;
                 if (AstVar* const varp = VN_CAST(formalp, Var)) {
                     defaultp = varp->valuep();
@@ -1588,13 +1644,13 @@ private:
                     }
                 }
                 if (defaultp) {
-                    active.push_back(formalp);
-                    replacementp = copyDefault(defaultp, ownerp, bindings, active);
-                    active.pop_back();
+                    activeps.push_back(formalp);
+                    replacementp = copyDefault(defaultp, ownerp, bindings, activeps);
+                    activeps.pop_back();
                 }
             }
             if (!replacementp) {
-                resultp->deleteTree();
+                VL_DO_DANGLING(resultp->deleteTree(), resultp);
                 return nullptr;
             }
             AstNode* const oldp = it->first;
@@ -1634,9 +1690,9 @@ private:
         // Prevent re-entry when classRefDeparam recurses through cellPinCleanup.
         if (!m_defaultCloneInProgress.insert(origClassRefp->classp()).second) return false;
         // Compare with the declaration's defaults, not this request's overrides.
-        std::vector<AstNode*> active;
+        std::vector<AstNode*> activeps;
         AstClassRefDType* const origClonep = VN_CAST(
-            copyDefault(const_cast<AstClassRefDType*>(origClassRefp), ownerp, {}, active),
+            copyDefault(const_cast<AstClassRefDType*>(origClassRefp), ownerp, {}, activeps),
             ClassRefDType);
         bool match = false;
         if (origClonep) {
@@ -2222,7 +2278,7 @@ private:
 
         // Record formal order once. Named pins may appear in any order, and
         // implicit pins are appended as their dependencies become available.
-        std::vector<AstNode*> formals;
+        std::vector<AstNode*> formalps;
         ParamBindings bindings;
         for (AstNode* const stmtp : classp->memberspList()) {
             if (AstParamTypeDType* const typep = VN_CAST(stmtp, ParamTypeDType)) {
@@ -2232,9 +2288,9 @@ private:
                 const AstVar* const varp = VN_CAST(stmtp, Var);
                 if (!varp || !varp->isGParam()) continue;
             }
-            formals.push_back(stmtp);
+            formalps.push_back(stmtp);
         }
-        if (formals.empty()) return;
+        if (formalps.empty()) return;
         for (AstPin* const pinp : VNList<AstPin>{paramsp}) {
             if (!pinp->exprp()) continue;  // Empty overrides use the declared default
             if (pinp->modPTypep()) {
@@ -2246,17 +2302,17 @@ private:
 
         // Even a nested default such as Wrapper#(T) can depend on a later
         // declaration. Publish a pin only once all its dependencies are bound.
-        std::vector<AstNode*> active;
+        std::vector<AstNode*> activeps;
         for (bool progress = true; progress;) {
             progress = false;
-            for (size_t i = 0; i < formals.size(); ++i) {
-                AstParamTypeDType* const typep = VN_CAST(formals[i], ParamTypeDType);
+            for (size_t i = 0; i < formalps.size(); ++i) {
+                AstParamTypeDType* const typep = VN_CAST(formalps[i], ParamTypeDType);
                 if (!typep) continue;
                 AstPin*& pinp = bindings.at(typep);
                 if (pinp) continue;
                 const AstRequireDType* const reqp = VN_CAST(typep->getChildDTypep(), RequireDType);
                 if (!reqp || !reqp->subDTypep()) continue;
-                AstNode* const boundp = copyDefault(reqp->subDTypep(), classp, bindings, active);
+                AstNode* const boundp = copyDefault(reqp->subDTypep(), classp, bindings, activeps);
                 if (!boundp) continue;
                 pinp = new AstPin{boundp->fileline(), static_cast<int>(i) + 1,
                                   "__paramNumber" + cvtToStr(i + 1), boundp};
@@ -2274,7 +2330,7 @@ private:
         // Specialization names are assembled in pin order. Keep equivalent
         // requests identical even when one spells out a dependent default.
         AstPin* nextp = classOrPackageRefp ? classOrPackageRefp->paramsp() : classRefDTypep->paramsp();
-        for (const AstNode* const formalp : formals) {
+        for (const AstNode* const formalp : formalps) {
             if (!nextp) break;
             const auto it = bindings.find(formalp);
             if (it == bindings.end() || !it->second) continue;
@@ -2535,8 +2591,7 @@ private:
             if (!m_reachedDecls.insert(declp).second) return false;
             // A private pin expression may still reference its template's declarations.
             // Even child iteration writes iterator state; only enter live declarations.
-            const AstNodeModule* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(declp);
-            return !ownerp || !ownerp->parameterizedTemplate();
+            return !inTemplate(declp);
         }
 
         void iterateDecl(AstNode* declp, AstNode* subp) {
@@ -2778,9 +2833,10 @@ public:
     // A defparam's value is attached only at its target instance, after the
     // parent's expression walk. Bind its references along with ordinary pins.
     void applyDefparams(AstCell* cellp, const string& parentPath) {
+        string instanceName;
         for (AstPin* const pinp : cellp->paramspList()) {
             if (pinp->paramPath().empty()) continue;
-            const string instanceName = parentPath + "." + cellp->name();
+            if (instanceName.empty()) instanceName = parentPath + "." + cellp->name();
             if (!pinp->exprp()) {
                 const auto it = m_defparamValues.find(defparamPath(instanceName) + "." + pinp->name());
                 if (it != m_defparamValues.end()) {
@@ -2899,10 +2955,8 @@ public:
         }
         modp->parameterizedTemplate(true);
         modp->unlinkFrBack();
-        m_templates.push_back(modp);
-#ifdef VL_ASAN_WRITES
-        lockTemplate(modp);
-#endif
+        m_templateps.push_back(modp);
+        ParamTemplateLock::lockDefinition(modp);
     }
 
     // Only descend into live scopes. A generic class must carry its own nested declarations
@@ -2923,20 +2977,20 @@ public:
         // Keep the roots ahead of packages and other nodes elaborated in place.
         AstNodeModule* const restp = netlistp->modulesp();
         // Cloning a root can discover more templates.
-        const size_t count = m_templates.size();
+        const size_t count = m_templateps.size();
         for (size_t i = 0; i < count; ++i) {
-            AstNodeModule* const modp = m_templates[i];
+            AstNodeModule* const modp = m_templateps[i];
             if (VN_IS(modp, Module) && !modp->dead() && modp->isTop()) defaultClone(modp, restp);
         }
     }
 
     void retireTemplates(AstNetlist* netlistp) {
-        for (AstNodeModule* const modp : m_templates) {
+        for (AstNodeModule* const modp : m_templateps) {
             modp->dead(true);
             if (modp->isTop()) modp->level(2);
             netlistp->addModulesp(modp);
         }
-        m_templates.clear();
+        m_templateps.clear();
     }
 
     // CONSTRUCTORS
@@ -2951,7 +3005,7 @@ public:
             }
         }
     }
-    ~ParamProcessor() { UASSERT(m_templates.empty(), "Unretired templates"); }
+    ~ParamProcessor() { UASSERT(m_templateps.empty(), "Unretired templates"); }
     VL_UNCOPYABLE(ParamProcessor);
 };
 
@@ -3172,68 +3226,6 @@ public:
 };
 
 //######################################################################
-// With --debug-template-protect, trap writes to the original AST node bodies
-// while their clones are elaborated.
-// This does not cover separately allocated member storage or shared types outside the tree.
-
-#ifdef VL_ASAN_WRITES
-class ParamTemplateLock final {
-    // STATE
-    std::unordered_map<const AstNode*, size_t> m_nodes;  // Live locked nodes and their sizes
-    static thread_local ParamTemplateLock* t_activep;  // Lock owned by this elaboration
-
-public:
-    static void forget(const AstNode* nodep) {
-        if (t_activep) t_activep->m_nodes.erase(nodep);
-    }
-    static void lockDefinition(const AstNodeModule* modp) {
-        if (t_activep && !modp->dead()) t_activep->lockTree(modp);
-    }
-    // Lock 'nodep' and every node below it
-    void lockTree(const AstNode* nodep) {
-        if (!v3Global.opt.debugTemplateProtect()) return;
-        UASSERT_STATIC(!t_activep || t_activep == this, "Overlapping template locks");
-        t_activep = this;
-        if (m_nodes.count(nodep)) return;  // Already covered by an enclosing template
-        nodep->foreach([this](const AstNode* np) {
-            const size_t size = VNType::typeInfo(np->type()).m_sizeof;
-            m_nodes.emplace(np, size);
-            ASAN_POISON_MEMORY_REGION(np, size);
-        });
-    }
-    // Unlock, as retiring the templates comes next
-    void unlock() {
-        for (const auto& it : m_nodes) ASAN_UNPOISON_MEMORY_REGION(it.first, it.second);
-        m_nodes.clear();
-        if (t_activep == this) t_activep = nullptr;
-    }
-    ~ParamTemplateLock() { unlock(); }
-    VL_UNCOPYABLE(ParamTemplateLock);
-    ParamTemplateLock() {
-        if (v3Global.opt.debugTemplateProtect()) {
-            UASSERT_STATIC(!t_activep, "Overlapping template locks");
-            t_activep = this;
-        }
-    }
-};
-
-thread_local ParamTemplateLock* ParamTemplateLock::t_activep = nullptr;
-
-static void lockTemplate(const AstNodeModule* modp) { ParamTemplateLock::lockDefinition(modp); }
-
-void V3Param::forgetLockedNode(const AstNode* nodep) { ParamTemplateLock::forget(nodep); }
-#else
-class ParamTemplateLock final {
-public:
-    static void lockDefinition(const AstNodeModule*) {}
-    void lockTree(const AstNode*) {}
-    void unlock() {}
-    VL_UNCOPYABLE(ParamTemplateLock);
-    ParamTemplateLock() = default;
-};
-#endif
-
-//######################################################################
 // Process parameter top state
 
 class ParamState final {
@@ -3264,8 +3256,8 @@ class ParamVisitor final : public VNVisitor {
 
     bool m_iterateModule = false;  // Iterating module body
     string m_unlinkedTxt;  // Text for AstUnlinkedRef
-    std::vector<AstUnlinkedRef*> m_pendingSelectors;  // Need a queued cell's enum
-    std::vector<AstCell*> m_bindingCells;  // Detect circular hierarchical pin dependencies
+    std::vector<AstUnlinkedRef*> m_pendingSelectorps;  // Need a queued cell's enum
+    std::vector<AstCell*> m_bindingCellps;  // Detect circular hierarchical pin dependencies
     bool m_deferSelector = false;  // Current path needs a binding from the queue
     // Cells left to process (in current module), keyed by (!isIface, !inClassExtends)
     std::multimap<std::pair<bool, bool>, AstNode*> m_cellps;
@@ -3399,18 +3391,18 @@ class ParamVisitor final : public VNVisitor {
                     m_state.m_parentps[newModp].insert(modp);
                 }
             }
-            if (!m_pendingSelectors.empty()) {
+            if (!m_pendingSelectorps.empty()) {
                 VL_RESTORER(m_modp);
                 m_modp = modp;
                 VL_RESTORER_CLEAR(m_modIfaceRefs);
                 VL_RESTORER(m_modIfaceRefsDone);
                 m_modIfaceRefsDone = false;
-                for (AstUnlinkedRef* const refp : m_pendingSelectors) {
+                for (AstUnlinkedRef* const refp : m_pendingSelectorps) {
                     VL_RESTORER(m_deferSelector);
                     m_deferSelector = false;
                     resolveUnlinked(refp);
                 }
-                m_pendingSelectors.clear();
+                m_pendingSelectorps.clear();
             }
         }
 
@@ -3569,11 +3561,11 @@ class ParamVisitor final : public VNVisitor {
         if (cellp && cellp->paramsp()) {
             m_processor.applyDefparams(cellp, path);
             if (cellp->paramsp()) {
-                m_bindingCells.push_back(cellp);
+                m_bindingCellps.push_back(cellp);
                 cellp->paramsp()->foreachAndNext([&](AstVarXRef* refp) {
                     bindPinMember(refp, parentp);
                 });
-                m_bindingCells.pop_back();
+                m_bindingCellps.pop_back();
             }
         }
         AstNodeModule* const livep = m_processor.nodeDeparam(nodep, srcp, parentp, path);
@@ -3587,27 +3579,35 @@ class ParamVisitor final : public VNVisitor {
         return livep;
     }
 
+    static AstCell* findDirectCell(AstNodeModule* modp, const string& name) {
+        for (AstNode* const stmtp : modp->stmtspList()) {
+            AstCell* const cellp = VN_CAST(stmtp, Cell);
+            if (cellp && cellp->name() == name) return cellp;
+        }
+        return nullptr;
+    }
+
+    static bool isUnexpandedArray(const AstCell* cellp) {
+        return cellp->rangep() && cellp->arrayIdx() < 0;
+    }
+
     AstNodeModule* bindPinPath(AstNodeModule* parentp, const string& path) {
         // Resolve each child in its live parent, so a forward query such as
         // $bits(mid.inner.sig) sees the overrides on both instances.
         for (size_t start = 0;;) {
             const size_t dot = path.find('.', start);
             const string name = path.substr(start, dot - start);
-            AstNodeModule* childp = V3LinkDotIfaceCapture::followCellPath(parentp, name);
-            if (!childp) return nullptr;
-            if (childp->parameterizedTemplate()) {
-                for (AstNode* const stmtp : parentp->stmtspList()) {
-                    AstCell* const targetp = VN_CAST(stmtp, Cell);
-                    if (!targetp || targetp->name() != name) continue;
-                    if (std::find(m_bindingCells.begin(), m_bindingCells.end(), targetp)
-                            != m_bindingCells.end()
-                        || !readyForEarlyBinding(targetp)) return nullptr;
-                    childp = ensureSpecialized(targetp, targetp->modp(), parentp,
-                                               parentp->someInstanceName());
-                    break;
-                }
-                if (!childp || childp->parameterizedTemplate()) return nullptr;
+            AstCell* const cellp = findDirectCell(parentp, name);
+            // Interface ports and indexed instances need the general path lookup.
+            AstNodeModule* childp = cellp ? cellp->modp()
+                                          : V3LinkDotIfaceCapture::followCellPath(parentp, name);
+            if (childp && childp->parameterizedTemplate() && cellp) {
+                if (std::find(m_bindingCellps.begin(), m_bindingCellps.end(), cellp)
+                        != m_bindingCellps.end()
+                    || !readyForEarlyBinding(cellp)) return nullptr;
+                childp = ensureSpecialized(cellp, childp, parentp, parentp->someInstanceName());
             }
+            if (!childp || childp->parameterizedTemplate()) return nullptr;
             if (dot == string::npos) return childp;
             parentp = childp;
             start = dot + 1;
@@ -3616,8 +3616,7 @@ class ParamVisitor final : public VNVisitor {
 
     void bindPinMember(AstVarXRef* refp, AstNodeModule* parentp) {
         if (!refp->varp() || refp->dotted().empty()) return;
-        const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(refp->varp());
-        if (!ownerp || !ownerp->parameterizedTemplate()) return;
+        if (!inTemplate(refp->varp())) return;
         if (m_processor.relinkCellMember(refp, bindPinPath(parentp, refp->dotted()))) return;
         refp->v3error("Expecting expression to be constant, but variable isn't const: "
                       << refp->prettyNameQ());
@@ -3628,7 +3627,7 @@ class ParamVisitor final : public VNVisitor {
     // Before visiting the body we cannot consume an unexpanded instance array,
     // a generate pin, or an interface connection whose target is not live yet.
     static bool readyForEarlyBinding(AstCell* cellp) {
-        if (cellp->rangep() && cellp->arrayIdx() < 0) return false;
+        if (isUnexpandedArray(cellp)) return false;
         for (AstPin* const pinp : cellp->pinspList()) {
             AstNode* exprp = pinp->exprp();
             if (unlinkedGenBlockPinRef(exprp)) return false;
@@ -3647,8 +3646,7 @@ class ParamVisitor final : public VNVisitor {
         // Defer only references that still need binding in the parent scope.
         return !cellp->paramsp() || !cellp->paramsp()->existsAndNext([](const AstVarXRef* refp) {
             if (!refp->varp() || !refp->varp()->isIfaceParam()) return false;
-            const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(refp->varp());
-            return ownerp && ownerp->parameterizedTemplate();
+            return inTemplate(refp->varp());
         });
     }
 
@@ -3660,7 +3658,7 @@ class ParamVisitor final : public VNVisitor {
             }
             // A sibling can connect to an element before this interface's queue turn.
             // Expand first; never consume the pins on the unsplit array.
-            if (cellp->rangep() && cellp->arrayIdx() < 0) {
+            if (isUnexpandedArray(cellp)) {
                 stmtp = expandCellArray(cellp);
             }
             AstCell* const elementp = VN_AS(stmtp, Cell);
@@ -3872,7 +3870,7 @@ class ParamVisitor final : public VNVisitor {
         return firstp;
     }
     void visit(AstCell* nodep) override {
-        if (nodep->rangep() && nodep->arrayIdx() < 0) {
+        if (isUnexpandedArray(nodep)) {
             const string name = nodep->name();
             AstCell* const firstp = expandCellArray(nodep);
             if (VN_IS(firstp->modp(), Iface)) m_ifaceInstCells.emplace(name, firstp);
@@ -4007,8 +4005,7 @@ class ParamVisitor final : public VNVisitor {
                         if (varp->varType() == VVarType::LPARAM && !VN_IS(varp->valuep(), Const)) {
                             return true;
                         }
-                        const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(varp);
-                        return ownerp && ownerp->parameterizedTemplate();
+                        return inTemplate(varp);
                     })) return;
                 // Defer if value has any unresolved Dot, or references a deferred lparam
                 const bool hasDot = nodep->valuep()->exists([](AstDot*) { return true; });
@@ -4048,8 +4045,7 @@ class ParamVisitor final : public VNVisitor {
         if (!varp || varp->user2()) return;
         // An inherited member or a dotted port may still refer to its declaration.
         // LinkDot binds those references after the selected owner is elaborated.
-        const AstNodeModule* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(varp);
-        if (ownerp && ownerp->parameterizedTemplate()) return;
+        if (inTemplate(varp)) return;
         iterate(varp);
     }
     bool bindIfaceMember(AstVarXRef* refp, AstNodeModule* livep) {
@@ -4069,13 +4065,14 @@ class ParamVisitor final : public VNVisitor {
         const auto it = m_ifaceInstCells.find(name);
         if (it != m_ifaceInstCells.end()) return it->second;
         const auto& vars = modIfaceRefs();
+        if (vars.empty()) return nullptr;
         const auto varIt = vars.find(name + "__Viftop");
         if (varIt == vars.end()) return nullptr;
         const AstIfaceRefDType* const dtypep
             = VN_CAST(varIt->second->subDTypep()->elemDTypep(), IfaceRefDType);
         if (!dtypep || !dtypep->cellp()) return nullptr;
         AstCell* const cellp = dtypep->cellp();
-        if (cellp->rangep() && cellp->arrayIdx() < 0) return nullptr;
+        if (isUnexpandedArray(cellp)) return nullptr;
         m_ifaceInstCells.emplace(name, cellp);
         return cellp;
     }
@@ -4086,6 +4083,7 @@ class ParamVisitor final : public VNVisitor {
         if (!m_modp->isTop() || !refp->varp() || refp->dotted().empty()
             || refp->dotted().find('.') != string::npos) return;
         const auto& ports = modIfaceRefs();
+        if (ports.empty()) return;
         const auto it = ports.find(AstNode::nameNoArray(refp->dotted()));
         if (it == ports.end()) return;
         AstIfaceRefDType* const typep
@@ -4093,7 +4091,7 @@ class ParamVisitor final : public VNVisitor {
         if (!typep || typep->cellp() || !typep->ifacep()) return;
         AstNodeModule* const livep
             = ensureSpecialized(typep, typep->ifacep(), m_modp, m_modp->someInstanceName());
-        m_processor.relinkCellMember(refp, livep);
+        bindIfaceMember(refp, livep);
     }
 
     void visit(AstVarXRef* nodep) override {
@@ -4155,14 +4153,11 @@ class ParamVisitor final : public VNVisitor {
     // expression, not a partially substituted path.
     bool bindSelectorEnum(AstEnumItemRef* refp) {
         if (!refp->itemp() || refp->dotted().empty()) return true;
-        for (AstNode* const stmtp : m_modp->stmtspList()) {
-            AstCell* const cellp = VN_CAST(stmtp, Cell);
-            if (!cellp || cellp->name() != refp->dotted()) continue;
+        if (AstCell* const cellp = findDirectCell(m_modp, refp->dotted())) {
             if (cellp->modp()->parameterizedTemplate() && !readyForEarlyBinding(cellp)) return false;
             AstNodeModule* const livep
                 = ensureSpecialized(cellp, cellp->modp(), m_modp, m_modp->someInstanceName());
             if (livep) m_processor.relinkEnumItem(refp, livep);
-            break;
         }
         return true;
     }
@@ -4171,7 +4166,7 @@ class ParamVisitor final : public VNVisitor {
         VL_RESTORER(m_deferSelector);
         m_deferSelector = false;
         resolveUnlinked(nodep);
-        if (m_deferSelector) m_pendingSelectors.push_back(nodep);
+        if (m_deferSelector) m_pendingSelectorps.push_back(nodep);
     }
 
     void resolveUnlinked(AstUnlinkedRef* nodep) {
@@ -4428,6 +4423,15 @@ public:
 //######################################################################
 // Process top handler
 
+template <typename T_Func>
+static void foreachLiveNode(AstNetlist* rootp, const T_Func& func) {
+    for (AstNodeModule* const modp : rootp->modulespList()) {
+        if (!modp->dead()) modp->foreach(func);
+    }
+    if (rootp->filesp()) rootp->filesp()->foreachAndNext(func);
+    if (rootp->miscsp()) rootp->miscsp()->foreachAndNext(func);
+}
+
 class ParamTop final {
     // NODE STATE
     // AstNodeModule::user1 -> bool: already fixed level (temporary)
@@ -4559,10 +4563,9 @@ public:
         // Keep definitions alive for relinking and isolation checks until V3Dead.
         processor.retireTemplates(netlistp);
 
-        // Drop stale hierarchical bindings before handing the live design to LinkDot.
+        // Let LinkDot resolve hierarchical and inherited references against live owners.
         netlistp->clearContainingModules();
-        netlistp->foreach([netlistp](AstNode* const nodep) {
-            // LinkDot resolves dotted names against the selected instance in the next pass.
+        foreachLiveNode(netlistp, [netlistp](AstNode* const nodep) {
             if (AstVarXRef* const refp = VN_CAST(nodep, VarXRef)) {
                 if (needsHierRelink(netlistp, refp, refp->varp())) refp->varp(nullptr);
             } else if (AstVarRef* const refp = VN_CAST(nodep, VarRef)) {
@@ -4639,11 +4642,7 @@ void V3Param::checkTemplateIsolation(AstNetlist* rootp) {
     };
     UASSERT_OBJ(!rootp->topModulep() || !rootp->topModulep()->user1(), rootp,
                 "Original module used as top");
-    for (AstNodeModule* const modp : rootp->modulespList()) {
-        if (!modp->dead()) modp->foreach(checkNode);
-    }
-    if (rootp->filesp()) rootp->filesp()->foreachAndNext(checkNode);
-    if (rootp->miscsp()) rootp->miscsp()->foreachAndNext(checkNode);
+    foreachLiveNode(rootp, checkNode);
 }
 
 void V3Param::selfTest() {

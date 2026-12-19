@@ -1428,7 +1428,7 @@ class LinkDotFindVisitor final : public VNVisitor {
                     cellp->modp(ifacep);
                     m_curSymp = m_modSymp = m_statep->insertTopIface(cellp, m_scope);
                     iterate(cellp);
-                    pushDeletep(cellp);
+                    VL_DO_DANGLING(pushDeletep(cellp), cellp);
                 }
             }
 
