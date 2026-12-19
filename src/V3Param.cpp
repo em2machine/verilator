@@ -391,9 +391,6 @@ class ParamProcessor final {
     // "instance.parameter" path -> value of a defparam, see ParamVisitor::visit(AstDefParam)
     std::unordered_map<std::string, AstNodeExpr*> m_defparamValues;
     VNDeleter m_deleter;  // Used to delay deletion of nodes
-    // Class default type paramater dependencies
-    std::vector<std::pair<AstParamTypeDType*, int>> m_classTypeParams;
-    std::unordered_map<AstParamTypeDType*, int> m_paramIndex;
 
     // Guard against infinite recursion in classTypeMatchesDefaultClone slow path
     std::unordered_set<const AstClass*> m_defaultCloneInProgress;
@@ -1551,11 +1548,72 @@ private:
         return found;
     }
 
+    using ParamBindings = std::unordered_map<const AstNode*, AstPin*>;
+
+    // Copy a default in the declaring class's environment. Actuals already belong
+    // to the caller; only declared defaults need recursive substitution. A null
+    // binding means a sibling type pin is not ready in this fixed-point iteration.
+    static AstNode* copyDefault(AstNode* sourcep, const AstNodeModule* ownerp,
+                                const ParamBindings& bindings, std::vector<AstNode*>& active) {
+        AstNode* resultp = cloneFragment(sourcep);
+        std::vector<std::pair<AstNode*, AstNode*>> refs;
+        resultp->foreach([&](AstNode* np) {
+            AstNode* formalp = nullptr;
+            if (const AstRefDType* const refp = VN_CAST(np, RefDType)) {
+                formalp = VN_CAST(refp->refDTypep(), ParamTypeDType);
+            } else if (const AstVarRef* const refp = VN_CAST(np, VarRef)) {
+                if (refp->varp() && refp->varp()->isGParam()) formalp = refp->varp();
+            }
+            if (formalp && V3LinkDotIfaceCapture::findOwnerModule(formalp) == ownerp) {
+                refs.emplace_back(np, formalp);
+            }
+        });
+        // Replace children before parents, which may own the child references.
+        for (auto it = refs.rbegin(); it != refs.rend(); ++it) {
+            AstNode* const formalp = it->second;
+            AstNode* replacementp = nullptr;
+            const auto binding = bindings.find(formalp);
+            if (binding != bindings.end()) {
+                if (binding->second && binding->second->exprp()) {
+                    replacementp = cloneFragment(binding->second->exprp());
+                }
+            } else if (std::find(active.begin(), active.end(), formalp) == active.end()) {
+                AstNode* defaultp = nullptr;
+                if (AstVar* const varp = VN_CAST(formalp, Var)) {
+                    defaultp = varp->valuep();
+                } else {
+                    defaultp = VN_AS(formalp, ParamTypeDType)->subDTypep();
+                    if (AstRequireDType* const reqp = VN_CAST(defaultp, RequireDType)) {
+                        defaultp = reqp->subDTypep();
+                    }
+                }
+                if (defaultp) {
+                    active.push_back(formalp);
+                    replacementp = copyDefault(defaultp, ownerp, bindings, active);
+                    active.pop_back();
+                }
+            }
+            if (!replacementp) {
+                resultp->deleteTree();
+                return nullptr;
+            }
+            AstNode* const oldp = it->first;
+            if (oldp == resultp) {
+                resultp = replacementp;
+            } else {
+                oldp->replaceWith(replacementp);
+            }
+            VL_DO_DANGLING(oldp->deleteTree(), oldp);
+        }
+        return resultp;
+    }
+
     // Check if exprp's class matches origp's class after deparameterization.
     // Handles both the simple case (known default clone) and the
     // nested case where the default's inner class has non-default sub-parameters
     // (e.g., uvm_sequence#(uvm_reg_item) where uvm_reg_item != default uvm_sequence_item).
-    bool classTypeMatchesDefaultClone(const AstNodeDType* exprp, const AstNodeDType* origp) {
+    bool classTypeMatchesDefaultClone(const AstNodeDType* exprp, const AstNodeDType* origp,
+                                      const AstNodeModule* ownerp) {
         exprp = exprp->skipRefp();
         origp = origp->skipRefp();
         const auto* const exprClassRefp = VN_CAST(exprp, ClassRefDType);
@@ -1575,12 +1633,16 @@ private:
             return false;
         // Prevent re-entry when classRefDeparam recurses through cellPinCleanup.
         if (!m_defaultCloneInProgress.insert(origClassRefp->classp()).second) return false;
-        // const_cast safe: cloneTree doesn't modify the source
-        AstClassRefDType* const origClonep
-            = cloneFragment(const_cast<AstClassRefDType*>(origClassRefp));
-        AstNodeModule* const resolvedModp = classRefDeparam(origClonep, origClassRefp->classp());
-        const bool match = resolvedModp && VN_CAST(resolvedModp, Class) == exprClassRefp->classp();
-        VL_DO_DANGLING(origClonep->deleteTree(), origClonep);
+        // Compare with the declaration's defaults, not this request's overrides.
+        std::vector<AstNode*> active;
+        AstClassRefDType* const origClonep = VN_CAST(
+            copyDefault(const_cast<AstClassRefDType*>(origClassRefp), ownerp, {}, active),
+            ClassRefDType);
+        bool match = false;
+        if (origClonep) {
+            match = classRefDeparam(origClonep, origClassRefp->classp()) == exprClassRefp->classp();
+            VL_DO_DANGLING(origClonep->deleteTree(), origClonep);
+        }
         m_defaultCloneInProgress.erase(origClassRefp->classp());
         return match;
     }
@@ -1939,7 +2001,8 @@ private:
                                   << " violates parameter's forwarding type '"
                                   << modvarp->fwdType().ascii() << "'");
                 }
-                if (exprp->similarDType(origp) || classTypeMatchesDefaultClone(exprp, origp)) {
+                if (exprp->similarDType(origp)
+                    || classTypeMatchesDefaultClone(exprp, origp, srcModp)) {
                     // Setting parameter to its default value.  Just ignore it.
                     // This prevents making additional modules, and makes coverage more
                     // obvious as it won't show up under a unique module page name.
@@ -2157,101 +2220,67 @@ private:
 
         UASSERT_OBJ(classp, nodep, "Class or interface ref has no classp/ifacep");
 
-        // Get the parameter list for this class
-        m_classTypeParams.clear();
-        m_paramIndex.clear();
+        // Record formal order once. Named pins may appear in any order, and
+        // implicit pins are appended as their dependencies become available.
+        std::vector<AstNode*> formals;
+        ParamBindings bindings;
         for (AstNode* const stmtp : classp->memberspList()) {
-            if (AstParamTypeDType* paramTypep = VN_CAST(stmtp, ParamTypeDType)) {
-                // Only consider formal class type parameters (generic parameters),
-                // not localparam type declarations inside the class body.
-                if (!paramTypep->isGParam()) continue;
-                m_paramIndex.emplace(paramTypep, static_cast<int>(m_classTypeParams.size()));
-                m_classTypeParams.emplace_back(paramTypep, -1);
-            }
-        }
-
-        // For each parameter, detect either a dependent default (copy from previous param)
-        // or a direct type default (for ex. int). Store dependency index in
-        // m_classParams[i].second, default type in defaultTypeNodes[i].
-        std::vector<AstNodeDType*> defaultTypeNodes(m_classTypeParams.size(), nullptr);
-        for (size_t i = 0; i < m_classTypeParams.size(); ++i) {
-            AstParamTypeDType* const paramTypep = m_classTypeParams[i].first;
-            // Parser places defaults/constraints under childDTypep as AstRequireDType
-            AstRequireDType* const reqDtp = VN_CAST(paramTypep->getChildDTypep(), RequireDType);
-            if (!reqDtp) continue;
-
-            // If default is a reference to another param type, record dependency
-            if (AstRefDType* const refDtp = VN_CAST(reqDtp->subDTypep(), RefDType)) {
-                if (AstParamTypeDType* const sourceParamp
-                    = VN_CAST(refDtp->refDTypep(), ParamTypeDType)) {
-                    auto it = m_paramIndex.find(sourceParamp);
-                    if (it != m_paramIndex.end()) { m_classTypeParams[i].second = it->second; }
-                    continue;  // dependency handled
-                }
-            }
-
-            // If default is a direct type (for ex. int)
-            // also record dependency
-            if (AstNodeDType* const dtp = VN_CAST(reqDtp->lhsp(), NodeDType)) {
-                defaultTypeNodes[i] = dtp;
-            }
-        }
-
-        // Count existing pins and capture them by index for easy lookup
-        // Type parameters when named can be given in any order, but later we depend
-        // on the order when handling defaults. So here we reorder them
-        // for proper handling. The remaining ones are just pushed back
-        std::vector<AstPin*> pinsByIndex;
-        pinsByIndex.resize(m_classTypeParams.size(), nullptr);
-        for (AstPin* const pinp : VNList<AstPin>{paramsp}) {
-            AstParamTypeDType* const typep = pinp->modPTypep();
-            const auto it = typep ? m_paramIndex.find(typep) : m_paramIndex.end();
-            if (it != m_paramIndex.end()) {
-                pinsByIndex[it->second] = pinp;
+            if (AstParamTypeDType* const typep = VN_CAST(stmtp, ParamTypeDType)) {
+                if (!typep->isGParam()) continue;
+                bindings.emplace(typep, nullptr);
             } else {
-                pinsByIndex.push_back(pinp);
+                const AstVar* const varp = VN_CAST(stmtp, Var);
+                if (!varp || !varp->isGParam()) continue;
+            }
+            formals.push_back(stmtp);
+        }
+        if (formals.empty()) return;
+        for (AstPin* const pinp : VNList<AstPin>{paramsp}) {
+            if (pinp->modPTypep()) {
+                bindings[pinp->modPTypep()] = pinp;
+            } else if (pinp->modVarp() && pinp->exprp()) {
+                bindings[pinp->modVarp()] = pinp;
             }
         }
 
-        // For each missing parameter, get its pin from dependency or direct default.
-        // A dependent default can reference a parameter declared later (not IEEE, but
-        // we support it here), so repeat until no further parameter can be resolved.
-        for (bool resolvedSome = true; resolvedSome;) {
-            resolvedSome = false;
-            for (size_t paramIdx = 0; paramIdx < m_classTypeParams.size(); paramIdx++) {
-                if (pinsByIndex[paramIdx]) continue;
-                const int sourceParamIdx = m_classTypeParams[paramIdx].second;
-
-                AstPin* newPinp = nullptr;
-
-                // Case 1: Dependent default -> clone the source pin's type, but only once
-                // the source parameter itself has been resolved (it might be listed later)
-                if (sourceParamIdx >= 0 && pinsByIndex[sourceParamIdx]) {
-                    newPinp = pinsByIndex[sourceParamIdx]->cloneTree(false);
+        // Even a nested default such as Wrapper#(T) can depend on a later
+        // declaration. Publish a pin only once all its dependencies are bound.
+        std::vector<AstNode*> active;
+        for (bool progress = true; progress;) {
+            progress = false;
+            for (size_t i = 0; i < formals.size(); ++i) {
+                AstParamTypeDType* const typep = VN_CAST(formals[i], ParamTypeDType);
+                if (!typep) continue;
+                AstPin*& pinp = bindings.at(typep);
+                if (pinp) continue;
+                const AstRequireDType* const reqp = VN_CAST(typep->getChildDTypep(), RequireDType);
+                if (!reqp || !reqp->subDTypep()) continue;
+                AstNode* const boundp = copyDefault(reqp->subDTypep(), classp, bindings, active);
+                if (!boundp) continue;
+                pinp = new AstPin{boundp->fileline(), static_cast<int>(i) + 1,
+                                  "__paramNumber" + cvtToStr(i + 1), boundp};
+                pinp->param(true);
+                pinp->modPTypep(typep);
+                if (classOrPackageRefp) {
+                    classOrPackageRefp->addParamsp(pinp);
+                } else {
+                    classRefDTypep->addParamsp(pinp);
                 }
+                progress = true;
+            }
+        }
 
-                // Case 2: Direct default type (e.g., int), create a new pin with that dtype
-                if (!newPinp && defaultTypeNodes[paramIdx]) {
-                    AstNodeDType* const dtypep = defaultTypeNodes[paramIdx];
-                    newPinp = new AstPin{dtypep->fileline(), static_cast<int>(paramIdx) + 1,
-                                         "__paramNumber" + cvtToStr(paramIdx + 1),
-                                         cloneFragment(dtypep)};
-                }
-
-                if (newPinp) {
-                    newPinp->name("__paramNumber" + cvtToStr(paramIdx + 1));
-                    newPinp->param(true);
-                    newPinp->modPTypep(m_classTypeParams[paramIdx].first);
-                    if (classOrPackageRefp) {
-                        classOrPackageRefp->addParamsp(newPinp);
-                    } else if (classRefDTypep) {
-                        classRefDTypep->addParamsp(newPinp);
-                    }
-                    // Update local tracking so future dependent defaults can find it
-                    pinsByIndex[paramIdx] = newPinp;
-                    if (!paramsp) paramsp = newPinp;
-                    resolvedSome = true;
-                }
+        // Specialization names are assembled in pin order. Keep equivalent
+        // requests identical even when one spells out a dependent default.
+        AstPin* nextp = classOrPackageRefp ? classOrPackageRefp->paramsp() : classRefDTypep->paramsp();
+        for (const AstNode* const formalp : formals) {
+            if (!nextp) break;
+            const auto it = bindings.find(formalp);
+            if (it == bindings.end() || !it->second) continue;
+            if (it->second == nextp) {
+                nextp = VN_CAST(nextp->nextp(), Pin);
+            } else {
+                nextp->addHereThisAsNext(it->second->unlinkFrBack());
             }
         }
     }
@@ -2680,10 +2709,24 @@ public:
         return m_inheritedTypeRefs.count(refp);
     }
 
-    void relinkIfaceMember(AstVarXRef* refp, AstIface* ifacep) {
-        if (AstVar* const varp = VN_CAST(m_memberMap.findMember(ifacep, refp->name()), Var)) {
-            refp->varp(varp);
+    bool relinkCellMember(AstVarXRef* refp, AstNodeModule* livep) {
+        if (!livep || livep->parameterizedTemplate()) return false;
+        AstVar* varp = nullptr;
+        if (VN_IS(livep, Iface)) {
+            varp = VN_CAST(m_memberMap.findMember(livep, refp->name()), Var);
+        } else {
+            // VMemberMap does not index modules. Hierarchical module parameters
+            // are rare and may include localparams, not just cloned pin formals.
+            for (AstNode* const stmtp : livep->stmtspList()) {
+                if (VN_IS(stmtp, Var) && stmtp->name() == refp->name()) {
+                    varp = VN_AS(stmtp, Var);
+                    break;
+                }
+            }
         }
+        if (!varp) return false;
+        refp->varp(varp);
+        return true;
     }
 
     void relinkEnumItem(AstEnumItemRef* refp, AstNodeModule* livep) const {
@@ -2731,6 +2774,27 @@ public:
         DeferredResolverVisitor{*this, rootp};
     }
 
+    // A defparam's value is attached only at its target instance, after the
+    // parent's expression walk. Bind its references along with ordinary pins.
+    void applyDefparams(AstCell* cellp, const string& parentPath) {
+        for (AstPin* const pinp : cellp->paramspList()) {
+            if (pinp->paramPath().empty()) continue;
+            const string instanceName = parentPath + "." + cellp->name();
+            if (!pinp->exprp()) {
+                const auto it = m_defparamValues.find(defparamPath(instanceName) + "." + pinp->name());
+                if (it != m_defparamValues.end()) {
+                    pinp->exprp(it->second->cloneTree(false));
+                    continue;
+                }
+            } else if (instanceName == pinp->paramPath()
+                       || VString::endsWith(instanceName, "." + pinp->paramPath())) {
+                continue;
+            }
+            // A different instance or an unselected generate branch.
+            VL_DO_DANGLING(m_deleter.pushDeletep(pinp->unlinkFrBack()), pinp);
+        }
+    }
+
     AstNodeModule* nodeDeparam(AstNode* nodep, AstNodeModule* srcModp, AstNodeModule* modp,
                                const string& someInstanceName) {
         // Return new or reused de-parameterized module
@@ -2756,24 +2820,6 @@ public:
             = nodeName.empty() ? someInstanceName : (someInstanceName + "." + nodeName);
 
         if (AstCell* const cellp = VN_CAST(nodep, Cell)) {
-            for (AstPin* const pinp : cellp->paramspList()) {
-                if (pinp->paramPath().empty()) continue;
-                if (!pinp->exprp()) {  // Value from the instance of the defparam's module
-                    const auto it
-                        = m_defparamValues.find(defparamPath(instanceName) + "." + pinp->name());
-                    if (it != m_defparamValues.end()) {
-                        pinp->exprp(it->second->cloneTree(false));
-                        continue;
-                    }
-                    // No value: the defparam sets another instance of this module, or is in a
-                    // generate block not built. ParamVisitor::iterateDefParams registers values
-                    // before specializing any instance they may set.
-                } else if (instanceName == pinp->paramPath()
-                           || VString::endsWith(instanceName, "." + pinp->paramPath())) {
-                    continue;
-                }
-                VL_DO_DANGLING(m_deleter.pushDeletep(pinp->unlinkFrBack()), pinp);
-            }
             // Nested generic-iface forwarding (#7454): rewrite VarRef placeholders
             // left by V3LinkDot to concrete IfaceRefDTypes now that the enclosing
             // module has been specialized.
@@ -3218,6 +3264,7 @@ class ParamVisitor final : public VNVisitor {
     bool m_iterateModule = false;  // Iterating module body
     string m_unlinkedTxt;  // Text for AstUnlinkedRef
     std::vector<AstUnlinkedRef*> m_pendingSelectors;  // Need a queued cell's enum
+    std::vector<AstCell*> m_bindingCells;  // Detect circular hierarchical pin dependencies
     bool m_deferSelector = false;  // Current path needs a binding from the queue
     // Cells left to process (in current module), keyed by (!isIface, !inClassExtends)
     std::multimap<std::pair<bool, bool>, AstNode*> m_cellps;
@@ -3357,7 +3404,11 @@ class ParamVisitor final : public VNVisitor {
                 VL_RESTORER_CLEAR(m_modIfaceRefs);
                 VL_RESTORER(m_modIfaceRefsDone);
                 m_modIfaceRefsDone = false;
-                for (AstUnlinkedRef* const refp : m_pendingSelectors) resolveUnlinked(refp);
+                for (AstUnlinkedRef* const refp : m_pendingSelectors) {
+                    VL_RESTORER(m_deferSelector);
+                    m_deferSelector = false;
+                    resolveUnlinked(refp);
+                }
                 m_pendingSelectors.clear();
             }
         }
@@ -3514,6 +3565,16 @@ class ParamVisitor final : public VNVisitor {
             const AstIfaceRefDType* const typep = VN_CAST(nodep, IfaceRefDType);
             if (typep && !typep->paramsp()) return srcp;
         }
+        if (cellp && cellp->paramsp()) {
+            m_processor.applyDefparams(cellp, path);
+            if (cellp->paramsp()) {
+                m_bindingCells.push_back(cellp);
+                cellp->paramsp()->foreachAndNext([&](AstVarXRef* refp) {
+                    bindPinMember(refp, parentp);
+                });
+                m_bindingCells.pop_back();
+            }
+        }
         AstNodeModule* const livep = m_processor.nodeDeparam(nodep, srcp, parentp, path);
         if (livep && livep != srcp && VN_IS(livep, Iface)) {
             logTemplateLeakRefs(parentp, srcp, "after specialization", nodep);
@@ -3523,6 +3584,31 @@ class ParamVisitor final : public VNVisitor {
             specializeNestedIfaceCells(livep);
         }
         return livep;
+    }
+
+    void bindPinMember(AstVarXRef* refp, AstNodeModule* parentp) {
+        if (!refp->varp() || refp->dotted().empty()) return;
+        const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(refp->varp());
+        if (!ownerp || !ownerp->parameterizedTemplate()) return;
+        AstNodeModule* livep = V3LinkDotIfaceCapture::followCellPath(parentp, refp->dotted());
+        if (livep && livep->parameterizedTemplate()) {
+            // A forward reference can demand a sibling before the normal queue does.
+            for (AstNode* const stmtp : parentp->stmtspList()) {
+                AstCell* const targetp = VN_CAST(stmtp, Cell);
+                if (!targetp || targetp->name() != refp->dotted()) continue;
+                if (std::find(m_bindingCells.begin(), m_bindingCells.end(), targetp)
+                        != m_bindingCells.end()
+                    || !readyForEarlyBinding(targetp)) break;
+                livep = ensureSpecialized(targetp, targetp->modp(), parentp,
+                                          parentp->someInstanceName());
+                break;
+            }
+        }
+        if (m_processor.relinkCellMember(refp, livep)) return;
+        refp->v3error("Expecting expression to be constant, but variable isn't const: "
+                      << refp->prettyNameQ());
+        refp->replaceWith(new AstConst{refp->fileline(), AstConst::Unsized32{}, 0});
+        VL_DO_DANGLING(pushDeletep(refp), refp);
     }
 
     // Before visiting the body we cannot consume an unexpanded instance array,
@@ -3543,9 +3629,12 @@ class ParamVisitor final : public VNVisitor {
                 return false;
             }
         }
-        // Interface parameters must first be bound in the parent scope.
+        // A connected modport may already have supplied the live parameter.
+        // Defer only references that still need binding in the parent scope.
         return !cellp->paramsp() || !cellp->paramsp()->existsAndNext([](const AstVarXRef* refp) {
-            return refp->varp() && refp->varp()->isIfaceParam();
+            if (!refp->varp() || !refp->varp()->isIfaceParam()) return false;
+            const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(refp->varp());
+            return ownerp && ownerp->parameterizedTemplate();
         });
     }
 
@@ -3896,21 +3985,17 @@ class ParamVisitor final : public VNVisitor {
             } else if (nodep->valuep()) {
                 // Resolve now: a sibling cell's pin fold may need this before linkDotParamed
                 resolveGenericIfaceDotsIn(nodep->valuep());
-                // If the value expression contains a VarXRef to an interface
-                // localparam whose value is not yet constant, defer constification
-                // to avoid premature widthing with unresolved values (see
-                // t_lparam_dep_iface tests).  When the referenced localparam is
-                // already const, proceed normally so FUNCREFs with resolved iface
-                // param args get folded.
-                bool hasUnresolvedLparamXRef = false;
-                nodep->valuep()->foreach([&](const AstVarXRef* xrefp) {
-                    if (const AstVar* const varp = xrefp->varp()) {
+                // Wait for LinkDot rather than width a declaration in a template
+                // or fold a localparam whose value is not available yet.
+                if (nodep->valuep()->exists([](AstVarXRef* refp) {
+                        AstVar* const varp = refp->varp();
+                        if (!varp) return false;
                         if (varp->varType() == VVarType::LPARAM && !VN_IS(varp->valuep(), Const)) {
-                            hasUnresolvedLparamXRef = true;
+                            return true;
                         }
-                    }
-                });
-                if (hasUnresolvedLparamXRef) return;
+                        const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(varp);
+                        return ownerp && ownerp->parameterizedTemplate();
+                    })) return;
                 // Defer if value has any unresolved Dot, or references a deferred lparam
                 const bool hasDot = nodep->valuep()->exists([](AstDot*) { return true; });
                 bool refsDeferred = false;
@@ -3953,31 +4038,15 @@ class ParamVisitor final : public VNVisitor {
         if (ownerp && ownerp->parameterizedTemplate()) return;
         iterate(varp);
     }
-    bool ifaceParamReplace(AstVarXRef* nodep, AstNode* candsp) {
-        for (AstNode* const candp : VNList<AstNode>{candsp}) {
-            if (nodep->name() == candp->name()) {
-                if (AstVar* const varp = VN_CAST(candp, Var)) {
-                    UINFO(9, "Found interface parameter: " << varp);
-                    // The interface may not have been visited yet (it is at a
-                    // deeper level in the work queue), so its localparams may
-                    // not be constified.  Eagerly constify here so that the
-                    // caller's hasUnresolvedLparamXRef check sees a Const.
-                    if (varp->isParam() && varp->valuep() && !VN_IS(varp->valuep(), Const)) {
-                        V3Const::constifyParamsEdit(varp);
-                        cleanTwoStateParamValue(varp);
-                    }
-                    nodep->varp(varp);
-                    return true;
-                } else if (const AstPin* const pinp = VN_CAST(candp, Pin)) {
-                    UINFO(9, "Found interface parameter: " << pinp);
-                    UASSERT_OBJ(pinp->exprp(), pinp, "Interface parameter pin missing expression");
-                    nodep->replaceWith(pinp->exprp()->cloneTree(false));
-                    VL_DO_DANGLING(pushDeletep(nodep), nodep);
-                    return true;
-                }
-            }
+    bool bindIfaceMember(AstVarXRef* refp, AstNodeModule* livep) {
+        if (!m_processor.relinkCellMember(refp, livep)) return false;
+        // An interface localparam can be needed before its body's queue turn.
+        AstVar* const varp = refp->varp();
+        if (varp->isParam() && varp->valuep() && !VN_IS(varp->valuep(), Const)) {
+            V3Const::constifyParamsEdit(varp);
+            cleanTwoStateParamValue(varp);
         }
-        return false;
+        return true;
     }
 
     // The declaration can follow its use. The implicit interface variable carries
@@ -4010,7 +4079,7 @@ class ParamVisitor final : public VNVisitor {
         if (!typep || typep->cellp() || !typep->ifacep()) return;
         AstNodeModule* const livep
             = ensureSpecialized(typep, typep->ifacep(), m_modp, m_modp->someInstanceName());
-        if (livep) m_processor.relinkIfaceMember(refp, VN_AS(livep, Iface));
+        m_processor.relinkCellMember(refp, livep);
     }
 
     void visit(AstVarXRef* nodep) override {
@@ -4034,15 +4103,17 @@ class ParamVisitor final : public VNVisitor {
                     AstNodeModule* const livep = ensureSpecialized(
                         ifacerefp, ifacerefp->ifacep(), m_modp,
                         m_modp->someInstanceName() + m_generateHierName);
-                    if (livep && ifaceParamReplace(nodep, livep->stmtsp())) return;
+                    if (bindIfaceMember(nodep, livep)) return;
                 }
             }
-            if (AstCell* const cellp = localIfaceCell(dotted)) {
-                // The first lookup may itself discover the first element of a split array.
-                if (cellp->arrayIdx() >= 0) nodep->dotted(cellp->name());
+        }
+        if (!nodep->varp() || dotted.empty() || dotted.find('.') != string::npos) return;
+        if (AstCell* const cellp = localIfaceCell(dotted)) {
+            if (nodep->varp()->isParam() && cellp->arrayIdx() >= 0) nodep->dotted(cellp->name());
+            if (!cellp->modp()->parameterizedTemplate() || readyForEarlyBinding(cellp)) {
                 AstNodeModule* const livep = ensureSpecialized(
                     cellp, cellp->modp(), m_modp, m_modp->someInstanceName() + m_generateHierName);
-                if (livep) ifaceParamReplace(nodep, livep->stmtsp());
+                bindIfaceMember(nodep, livep);
             }
         }
     }
@@ -4123,6 +4194,7 @@ class ParamVisitor final : public VNVisitor {
         for (AstNode* sp = nodep->selp(); sp;) {
             AstNode* const nextp = sp->nextp();
             if (AstUnlinkedRef* const nestedp = VN_CAST(sp, UnlinkedRef)) resolveUnlinked(nestedp);
+            if (m_deferSelector) return;
             sp = nextp;
         }
         for (AstNode* const sp : nodep->selpList()) {

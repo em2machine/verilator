@@ -56,6 +56,11 @@ module t;
       .ADDR_W(16)
   ) if1 ();  // 12 + 16 + 8 = 36
 
+  chkmod #(
+      .PAYLOAD_WIDTH($bits(if0.AWADDR)),
+      .EXPECT(64)
+  ) local_width ();
+
   bridge #(.EXPECT(84)) dut0 (.axi(if0));
   bridge #(.EXPECT(36)) dut1 (.axi(if1));
 
