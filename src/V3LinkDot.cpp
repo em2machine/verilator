@@ -1415,7 +1415,9 @@ class LinkDotFindVisitor final : public VNVisitor {
                             = LinkDotState::ifaceRefFromArray(varp->subDTypep());
                         if (refp && !refp->cellp()) ifacep = refp->ifacep();
                     } else if (m_statep->forPrimary() && varp->isIO()) {
-                        if (AstRefDType* const refp = VN_CAST(varp->subDTypep(), RefDType)) {
+                        // Peel array dimensions without following the unresolved type name.
+                        AstNodeDType* const elemTypep = varp->subDTypep()->elemDTypep(false);
+                        if (AstRefDType* const refp = VN_CAST(elemTypep, RefDType)) {
                             ifacep = m_statep->findIfaceType(refp, varp);
                         }
                     }

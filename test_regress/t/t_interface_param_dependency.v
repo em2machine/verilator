@@ -198,11 +198,14 @@ module param_chain #(
 endmodule
 
 
-interface outer_if (
+interface outer_if #(
+    int N = 2
+) (
     TEST_IF inner
 );
+  localparam int M = N;
   TEST_IF nested ();
-  TEST_IF arrayed [2] ();
+  TEST_IF arrayed [M] ();
   initial begin
     `checkd(inner.BAR, 80);
     `checkd(nested.BAR, 10);
@@ -216,6 +219,11 @@ module t;
   TEST_IF #(9) forward_if ();
   outer_if outer (.inner(later));
   TEST_IF #(8) later ();
+  outer_if #(3) wider (.inner(later));
+  initial begin
+    wider.arrayed[2].data = 32'd42;
+    `checkd(wider.arrayed[2].data, 32'd42);
+  end
   initial `checkd(FORWARD_BAR, 90);
 
   // Test case 1: FOO specified, BAR should be FOO*10

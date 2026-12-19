@@ -56,7 +56,29 @@ module sub (
   initial work = int'(i.I_WORK);
 endmodule
 
+module indexed_child #(
+    int K = 1
+) (
+    ifc port_if
+);
+  typedef enum int {IDX = K} sel_t;
+  ifc #(2) beats[2] ();
+  initial beats[IDX].data = 2'b01;
+endmodule
+
 module t;
+  // The selector must wait for the interface connection, not use the default IDX.
+  indexed_child #(.K(0)) x (.port_if(later));
+  wire forward_beat = |x.beats[x.IDX].data;
+  ifc #(8) later ();
+  indexed_child y[2] (.port_if(later));
+  wire array_beat = |y[1].beats[y[1].IDX].data;
+  if (1) begin : g_bus
+    ifc #(3) local_bus ();
+  end
+  indexed_child z (.port_if(g_bus.local_bus));
+  wire gen_beat = |z.beats[z.IDX].data;
+
   child #(.W(2)) a ();
   child #(.W(3)) b ();
   child c ();
@@ -75,6 +97,9 @@ module t;
   initial begin
     #1;
     `checkd(working, 1'b1);
+    `checkd(forward_beat, 1'b1);
+    `checkd(array_beat, 1'b1);
+    `checkd(gen_beat, 1'b1);
     `checkd(beat, 1'b1);
     `checkd(a.beats[a.P_BEAT].data, 3'b111);
     `checkd(b.beats[b.P_BEAT].data, 4'b1111);

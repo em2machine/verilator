@@ -1726,6 +1726,7 @@ private:
                 }
                 if (!any) break;
             }
+            resolveDeferredDotsReachableFrom(cloneVarp->subDTypep(), m_modp);
             // Skip the widthing constify if anything left can't be evaluated here: a
             // reference, as to a variable or around a cycle, an unresolved type
             // parameter, or a type or enum item of the template
@@ -1807,7 +1808,6 @@ private:
                         std::unordered_set<const AstPin*>& overridingTypePinsr) {
         if (!pinp->exprp()) return;  // No-connect
         if (AstVar* const modvarp = pinp->modVarp()) {
-            resolveDeferredDotsReachableFrom(modvarp->subDTypep(), m_modp);
             if (!modvarp->isGParam()) {
                 pinp->v3fatalSrc("Attempted parameter setting of non-parameter: Param "
                                  << pinp->prettyNameQ() << " of " << nodep->prettyNameQ());
@@ -2281,8 +2281,8 @@ private:
                 }
                 AstVar* const modvarp = pinp->modVarp();
                 if (!modvarp || !modvarp->isGParam()) continue;
-                resolveDeferredDotsReachableFrom(modvarp->subDTypep(), m_modp);
-                // An untyped pattern can't be folded without its parameter's type
+                // The formal belongs to the template. Resolve its type on the normalization
+                // copy after substitution, or on the specialization for an untyped pattern.
                 const AstPattern* const patternp = VN_CAST(pinp->exprp(), Pattern);
                 if (patternp && !patternp->childDTypep()) continue;
                 if (!VN_IS(pinp->exprp(), Const) && !VN_IS(pinp->exprp(), NodeCons)) {
@@ -2501,7 +2501,13 @@ private:
         bool m_inDecl = false;  // Under a declaration reached through a reference
         bool m_inDot = false;  // Under a dotted name, resolved by its own scope
 
-        bool firstReach(const AstNode* const declp) { return m_reachedDecls.insert(declp).second; }
+        bool firstReach(AstNode* declp) {
+            if (!m_reachedDecls.insert(declp).second) return false;
+            // A private pin expression may still reference its template's declarations.
+            // Even child iteration writes iterator state; only enter live declarations.
+            const AstNodeModule* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(declp);
+            return !ownerp || !ownerp->parameterizedTemplate();
+        }
 
         void iterateDecl(AstNode* declp, AstNode* subp) {
             VL_RESTORER(m_scopep);
@@ -2672,6 +2678,12 @@ public:
     }
     bool isInheritedTypeRef(const AstRefDType* refp) const {
         return m_inheritedTypeRefs.count(refp);
+    }
+
+    void relinkIfaceMember(AstVarXRef* refp, AstIface* ifacep) {
+        if (AstVar* const varp = VN_CAST(m_memberMap.findMember(ifacep, refp->name()), Var)) {
+            refp->varp(varp);
+        }
     }
 
     void relinkEnumItem(AstEnumItemRef* refp, AstNodeModule* livep) const {
@@ -3205,6 +3217,8 @@ class ParamVisitor final : public VNVisitor {
 
     bool m_iterateModule = false;  // Iterating module body
     string m_unlinkedTxt;  // Text for AstUnlinkedRef
+    std::vector<AstUnlinkedRef*> m_pendingSelectors;  // Need a queued cell's enum
+    bool m_deferSelector = false;  // Current path needs a binding from the queue
     // Cells left to process (in current module), keyed by (!isIface, !inClassExtends)
     std::multimap<std::pair<bool, bool>, AstNode*> m_cellps;
     std::unordered_map<const AstNode*, std::string>
@@ -3336,6 +3350,15 @@ class ParamVisitor final : public VNVisitor {
                     // Add to the hierarchy registry
                     m_state.m_parentps[newModp].insert(modp);
                 }
+            }
+            if (!m_pendingSelectors.empty()) {
+                VL_RESTORER(m_modp);
+                m_modp = modp;
+                VL_RESTORER_CLEAR(m_modIfaceRefs);
+                VL_RESTORER(m_modIfaceRefsDone);
+                m_modIfaceRefsDone = false;
+                for (AstUnlinkedRef* const refp : m_pendingSelectors) resolveUnlinked(refp);
+                m_pendingSelectors.clear();
             }
         }
 
@@ -3974,7 +3997,24 @@ class ParamVisitor final : public VNVisitor {
         return cellp;
     }
 
+    // Unlike a connected port, a top interface port has no parent pin to retarget
+    // its member references before a type query in a generate condition.
+    void bindTopIfaceMember(AstVarXRef* refp) {
+        if (!m_modp->isTop() || !refp->varp() || refp->dotted().empty()
+            || refp->dotted().find('.') != string::npos) return;
+        const auto& ports = modIfaceRefs();
+        const auto it = ports.find(AstNode::nameNoArray(refp->dotted()));
+        if (it == ports.end()) return;
+        AstIfaceRefDType* const typep
+            = VN_CAST(ParamProcessor::arraySubDTypeDeepp(it->second->subDTypep()), IfaceRefDType);
+        if (!typep || typep->cellp() || !typep->ifacep()) return;
+        AstNodeModule* const livep
+            = ensureSpecialized(typep, typep->ifacep(), m_modp, m_modp->someInstanceName());
+        if (livep) m_processor.relinkIfaceMember(refp, VN_AS(livep, Iface));
+    }
+
     void visit(AstVarXRef* nodep) override {
+        bindTopIfaceMember(nodep);
         // Check to see if the scope is just an interface because interfaces are special
         const string dotted = nodep->dotted();
         if (!dotted.empty() && nodep->varp() && nodep->varp()->isParam()) {
@@ -4025,7 +4065,32 @@ class ParamVisitor final : public VNVisitor {
         }
     }
 
+    // Bind selector enums before folding. A forward connection or a generate pin
+    // can require the normal queue order; in that case retain the entire dotted
+    // expression, not a partially substituted path.
+    bool bindSelectorEnum(AstEnumItemRef* refp) {
+        if (!refp->itemp() || refp->dotted().empty()) return true;
+        for (AstNode* const stmtp : m_modp->stmtspList()) {
+            AstCell* const cellp = VN_CAST(stmtp, Cell);
+            if (!cellp || cellp->name() != refp->dotted()) continue;
+            if (cellp->modp()->parameterizedTemplate() && !readyForEarlyBinding(cellp)) return false;
+            AstNodeModule* const livep
+                = ensureSpecialized(cellp, cellp->modp(), m_modp, m_modp->someInstanceName());
+            if (livep) m_processor.relinkEnumItem(refp, livep);
+            break;
+        }
+        return true;
+    }
+
     void visit(AstUnlinkedRef* nodep) override {
+        VL_RESTORER(m_deferSelector);
+        m_deferSelector = false;
+        resolveUnlinked(nodep);
+        if (m_deferSelector) m_pendingSelectors.push_back(nodep);
+    }
+
+    void resolveUnlinked(AstUnlinkedRef* nodep) {
+        VL_RESTORER_CLEAR(m_unlinkedTxt);
         AstVarXRef* const varxrefp = VN_CAST(nodep->refp(), VarXRef);
         AstNodeFTaskRef* const taskrefp = VN_CAST(nodep->refp(), NodeFTaskRef);
         AstEnumItemRef* const enumrefp = VN_CAST(nodep->refp(), EnumItemRef);
@@ -4040,9 +4105,11 @@ class ParamVisitor final : public VNVisitor {
             return;
         }
         iterate(nodep->cellrefp());
+        if (m_deferSelector) return;
 
         if (varxrefp) {
             varxrefp->dotted(m_unlinkedTxt);
+            bindTopIfaceMember(varxrefp);
         } else if (taskrefp) {
             taskrefp->dotted(m_unlinkedTxt);
         } else {
@@ -4052,20 +4119,22 @@ class ParamVisitor final : public VNVisitor {
         VL_DO_DANGLING(pushDeletep(nodep), nodep);
     }
     void visit(AstCellArrayRef* nodep) override {
-        // A selector such as a.beats[a.P_BEAT] needs a's enum, not the template's.
-        // Its cell may still be queued when the selector must be folded.
+        // A nested path such as y[1].a[y[1].IDX] needs its own index resolved first.
+        for (AstNode* sp = nodep->selp(); sp;) {
+            AstNode* const nextp = sp->nextp();
+            if (AstUnlinkedRef* const nestedp = VN_CAST(sp, UnlinkedRef)) resolveUnlinked(nestedp);
+            sp = nextp;
+        }
         for (AstNode* const sp : nodep->selpList()) {
             sp->foreach([&](AstEnumItemRef* refp) {
-                if (!refp->itemp() || refp->dotted().empty()) return;
-                for (AstNode* const stmtp : m_modp->stmtspList()) {
-                    AstCell* const cellp = VN_CAST(stmtp, Cell);
-                    if (!cellp || cellp->name() != refp->dotted()) continue;
-                    AstNodeModule* const livep = ensureSpecialized(
-                        cellp, cellp->modp(), m_modp, m_modp->someInstanceName());
-                    if (livep) m_processor.relinkEnumItem(refp, livep);
-                    break;
+                if (bindSelectorEnum(refp)) return;
+                if (m_inGenerateCond) {
+                    refp->v3error("Cannot resolve hierarchical enum in generate condition");
+                } else {
+                    m_deferSelector = true;
                 }
             });
+            if (m_deferSelector) return;
             V3Const::constifyParamsEdit(sp);
         }
         std::vector<int> indices;
