@@ -202,6 +202,7 @@ private:
     static LinkDotState* s_errorThisp;  // Last self, for error reporting only
 
     // MEMBERS
+    VNDeleter m_deleter;  // Synthetic top interface cells must outlive m_syms
     VSymGraph m_syms;  // Symbol table by hierarchy
     VSymGraph m_mods;  // Symbol table of all module names
     VSymEnt* m_dunitEntp = nullptr;  // $unit entry
@@ -455,6 +456,8 @@ public:
         return symp;
     }
     VSymEnt* insertTopIface(AstCell* nodep, const string& scopename) {
+        UASSERT_OBJ(!nodep->backp(), nodep, "Synthetic top interface cell should be unlinked");
+        m_deleter.pushDeletep(nodep);
         VSymEnt* const symp = new VSymEnt{&m_syms, nodep};
         UINFO(9, "      INSERTtopiface se" << cvtToHex(symp) << "  " << scopename << " " << nodep);
         symp->parentp(rootEntp());  // Needed so backward search can find name of top module
@@ -1432,7 +1435,6 @@ class LinkDotFindVisitor final : public VNVisitor {
                     cellp->modp(ifacep);
                     m_curSymp = m_modSymp = m_statep->insertTopIface(cellp, m_scope);
                     iterate(cellp);
-                    VL_DO_DANGLING(pushDeletep(cellp), cellp);
                 }
             }
 
