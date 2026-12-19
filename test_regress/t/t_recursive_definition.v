@@ -46,6 +46,8 @@ module t;
   initial begin
     automatic uvm_in_order_built_in_comparator #(int) sb = new;
     automatic uvm_in_order_built_in_comparator #(bit [7:0]) narrow = new;
+    automatic uvm_in_order_comparator #(.T()) empty_override = new;
+    if (empty_override.width() != 32) $stop;
     if (sized_comparator#(11)::width() != 11) $stop;
     if (sb.width() != 32 || narrow.width() != 8) $stop;
     implicit_t::count = 42;

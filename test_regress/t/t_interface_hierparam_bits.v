@@ -46,7 +46,21 @@ module bridge #(
   ) u_single ();
 endmodule
 
+module inner #(parameter int W = 1);
+  logic [W-1:0] sig;
+endmodule
+
+module mid #(parameter int W = 2);
+  inner #(.W(W + 1)) u_in ();
+endmodule
+
 module t;
+  chkmod #(
+      .PAYLOAD_WIDTH($bits(u_mid.u_in.sig)),
+      .EXPECT(14)
+  ) nested_width ();
+  mid #(.W(13)) u_mid ();
+
   axi_if #(
       .ID_W(12),
       .ADDR_W(64)

@@ -2236,9 +2236,10 @@ private:
         }
         if (formals.empty()) return;
         for (AstPin* const pinp : VNList<AstPin>{paramsp}) {
+            if (!pinp->exprp()) continue;  // Empty overrides use the declared default
             if (pinp->modPTypep()) {
                 bindings[pinp->modPTypep()] = pinp;
-            } else if (pinp->modVarp() && pinp->exprp()) {
+            } else if (pinp->modVarp()) {
                 bindings[pinp->modVarp()] = pinp;
             }
         }
@@ -3586,25 +3587,38 @@ class ParamVisitor final : public VNVisitor {
         return livep;
     }
 
+    AstNodeModule* bindPinPath(AstNodeModule* parentp, const string& path) {
+        // Resolve each child in its live parent, so a forward query such as
+        // $bits(mid.inner.sig) sees the overrides on both instances.
+        for (size_t start = 0;;) {
+            const size_t dot = path.find('.', start);
+            const string name = path.substr(start, dot - start);
+            AstNodeModule* childp = V3LinkDotIfaceCapture::followCellPath(parentp, name);
+            if (!childp) return nullptr;
+            if (childp->parameterizedTemplate()) {
+                for (AstNode* const stmtp : parentp->stmtspList()) {
+                    AstCell* const targetp = VN_CAST(stmtp, Cell);
+                    if (!targetp || targetp->name() != name) continue;
+                    if (std::find(m_bindingCells.begin(), m_bindingCells.end(), targetp)
+                            != m_bindingCells.end()
+                        || !readyForEarlyBinding(targetp)) return nullptr;
+                    childp = ensureSpecialized(targetp, targetp->modp(), parentp,
+                                               parentp->someInstanceName());
+                    break;
+                }
+                if (!childp || childp->parameterizedTemplate()) return nullptr;
+            }
+            if (dot == string::npos) return childp;
+            parentp = childp;
+            start = dot + 1;
+        }
+    }
+
     void bindPinMember(AstVarXRef* refp, AstNodeModule* parentp) {
         if (!refp->varp() || refp->dotted().empty()) return;
         const auto* const ownerp = V3LinkDotIfaceCapture::findOwnerModule(refp->varp());
         if (!ownerp || !ownerp->parameterizedTemplate()) return;
-        AstNodeModule* livep = V3LinkDotIfaceCapture::followCellPath(parentp, refp->dotted());
-        if (livep && livep->parameterizedTemplate()) {
-            // A forward reference can demand a sibling before the normal queue does.
-            for (AstNode* const stmtp : parentp->stmtspList()) {
-                AstCell* const targetp = VN_CAST(stmtp, Cell);
-                if (!targetp || targetp->name() != refp->dotted()) continue;
-                if (std::find(m_bindingCells.begin(), m_bindingCells.end(), targetp)
-                        != m_bindingCells.end()
-                    || !readyForEarlyBinding(targetp)) break;
-                livep = ensureSpecialized(targetp, targetp->modp(), parentp,
-                                          parentp->someInstanceName());
-                break;
-            }
-        }
-        if (m_processor.relinkCellMember(refp, livep)) return;
+        if (m_processor.relinkCellMember(refp, bindPinPath(parentp, refp->dotted()))) return;
         refp->v3error("Expecting expression to be constant, but variable isn't const: "
                       << refp->prettyNameQ());
         refp->replaceWith(new AstConst{refp->fileline(), AstConst::Unsized32{}, 0});
