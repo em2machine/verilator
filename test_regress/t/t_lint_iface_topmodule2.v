@@ -16,8 +16,15 @@ interface my_if #(
 
 endinterface
 
+interface plain_if #(
+    int N = 4
+);
+  localparam int X = N * 3;
+endinterface
+
 module t (
     input wire clk,
+    plain_if p,
     my_if.slave_mp in_if,
     my_if.master_mp out_if
 );
@@ -25,4 +32,6 @@ module t (
   assign out_if.valid = in_if.valid;
   assign out_if.data = in_if.data;
 
+  localparam int W = p.X;
+  if (W != 12) $error("Wrong default interface parameter");
 endmodule

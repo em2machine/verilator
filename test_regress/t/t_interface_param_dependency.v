@@ -198,7 +198,26 @@ module param_chain #(
 endmodule
 
 
+interface outer_if (
+    TEST_IF inner
+);
+  TEST_IF nested ();
+  TEST_IF arrayed [2] ();
+  initial begin
+    `checkd(inner.BAR, 80);
+    `checkd(nested.BAR, 10);
+    `checkd(arrayed[1].BAR, 10);
+  end
+endinterface
+
 module t;
+  // Both the parameter and the connection precede the interface declaration.
+  localparam int FORWARD_BAR = forward_if.BAR;
+  TEST_IF #(9) forward_if ();
+  outer_if outer (.inner(later));
+  TEST_IF #(8) later ();
+  initial `checkd(FORWARD_BAR, 90);
+
   // Test case 1: FOO specified, BAR should be FOO*10
   TEST_IF #(.FOO(5)) tif_1 ();
 
