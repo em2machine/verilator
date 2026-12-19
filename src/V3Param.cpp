@@ -960,22 +960,6 @@ private:
                     if (classRefp->classp() == oldClassp) { classRefp->classp(newClassp); }
                 }
             }
-        } else if (AstNodeFTaskRef* const ftaskRefp = VN_CAST(nodep, NodeFTaskRef)) {
-            // Also update FuncRef/TaskRef packagep to point to new class
-            // This fixes static method calls through typedefs in parameterized classes
-            if (ftaskRefp->classOrPackagep() == oldClassp) ftaskRefp->classOrPackagep(newClassp);
-            // Also update taskp if it points to a function in the old class.
-            // AstNodeFTask::classOrPackagep() (op1) holds a parse-time
-            // Dot/ClassOrPackageRef for extern declarations, which is deleted
-            // in LinkDot::moveExternFuncDecl before V3Param runs. For inline
-            // class methods op1 is nullptr. So this should never match.
-            if (AstNodeFTask* const oldTaskp = ftaskRefp->taskp()) {
-                if (oldTaskp->classOrPackagep() == oldClassp) {
-                    oldTaskp->v3fatalSrc(  // LCOV_EXCL_LINE
-                        "FTask classOrPackagep unexpectedly matches old class "
-                        << oldClassp->prettyNameQ());
-                }
-            }
         }
 
         if (nodep->op1p()) replaceRefsRecurse(nodep->op1p(), oldClassp, newClassp);
@@ -4530,30 +4514,9 @@ public:
         const ClassRefUnlinkerVisitor classUnlinkerVisitor{netlistp};
 
         netlistp->foreach([&processor](AstNodeFTaskRef* ftaskrefp) {
-            AstNodeFTask* ftaskp = ftaskrefp->taskp();
+            AstNodeFTask* const ftaskp = ftaskrefp->taskp();
             if (!ftaskp || !ftaskp->classMethod()) return;
-            // Find the nearest containing (ancestor) class for a node.
-            // Uses aboveLoopp() which correctly skips sibling links
-            // (e.g. covergroup classes) to find the true parent.
-            const auto ancestorClassOf = [](AstNode* startp) -> AstClass* {
-                for (AstNode* np = startp->aboveLoopp(); np; np = np->aboveLoopp()) {
-                    if (AstClass* const cp = VN_CAST(np, Class)) return cp;
-                }
-                return nullptr;
-            };
-            AstClass* refClassp = ancestorClassOf(ftaskrefp);
-            if (refClassp == ftaskrefp->classOrPackagep())
-                return;  // task is in the same class as reference
-            AstClass* classp = ancestorClassOf(ftaskp);
-            UASSERT_OBJ(classp, ftaskrefp, "Class method has no class above it");
-            // If the FUNCREF and its task are both in the same (clone) class but
-            // classOrPackagep still points to the old template, just retarget it
-            if (refClassp && refClassp == classp && ftaskrefp->classOrPackagep()
-                && ftaskrefp->classOrPackagep() != refClassp) {
-                ftaskrefp->classOrPackagep(refClassp);
-                return;
-            }
-            // A call to a class template's method uses its default clone
+            // Calls still targeting a template method use its default clone.
             if (AstNodeFTask* const newp = processor.defaultCloneMember(ftaskp)) {
                 ftaskrefp->taskp(newp);
                 ftaskrefp->classOrPackagep(VN_AS(newp->aboveLoopp(), Class));

@@ -22,10 +22,30 @@ class Class2 #(
   endfunction
 endclass
 
+class Outer #(int P = 3);
+  static function int value();
+    return P;
+  endfunction
+
+  class Inner;
+    typedef Outer def_t;
+    static function void check();
+      // A bare class scope names the enclosing specialization, unlike the typedef.
+      if (Outer::value() != 7) $stop;
+      if (def_t::value() != 3) $stop;
+    endfunction
+  endclass
+
+  static function void check_inner();
+    Inner::check();
+  endfunction
+endclass
+
 module t;
   initial begin
     typedef Class2#(Class1#(int)) Class;
     if (Class::get_p2() != Class1#(int)::get_p()) $stop;
+    Outer#(7)::check_inner();
     $write("*-* All Finished *-*\n");
     $finish;
   end
