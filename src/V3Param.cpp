@@ -848,7 +848,8 @@ private:
         return false;
     }
 
-    string parameterizedHierBlockName(AstNodeModule* modp, AstPin* paramPinsp) {
+    string parameterizedHierBlockName(AstNodeModule* modp, AstPin* paramPinsp,
+                                      const string& instanceName) {
         // Create a unique name in the following steps
         //  - Make a long name that includes all parameters, that appear
         //    in the alphabetical order.
@@ -872,8 +873,17 @@ private:
         if (pair.second) {  // Not cached yet, so check parameters
             // A separately compiled library cannot receive defparams aimed into its body
             if (const AstPin* const defparamp = nestedDefparamp(modp)) {
-                defparamp->v3warn(E_UNSUPPORTED, "Unsupported: defparam inside hierarchical block "
-                                                     << AstNode::prettyNameQ(modp->origName()));
+                // The detached definition has no instance path. Only qualify pins in
+                // this block; a defparam below it belongs to a different instance.
+                const bool local = v3Global.rootp()->containingModule(defparamp) == modp;
+                const string extra = local && !instanceName.empty()
+                                         ? "... note: In instance '" + instanceName + "'"
+                                         : "";
+                defparamp->fileline()->v3errorEnd(
+                    v3errorBuildMessage(V3Error::v3errorPrep(V3ErrorCode::E_UNSUPPORTED),
+                                        "Unsupported: defparam inside hierarchical block "
+                                            << AstNode::prettyNameQ(modp->origName())),
+                    extra);
             }
             // Using map with key=string so that we can scan it in deterministic order
             DefaultValueMap params;
@@ -2338,7 +2348,7 @@ private:
         if (debug() >= 9 && paramsp) paramsp->dumpTreeAndNext(cout, "-  cellparams: ");
 
         if (srcModp->hierBlock()) {
-            longname = parameterizedHierBlockName(srcModp, paramsp);
+            longname = parameterizedHierBlockName(srcModp, paramsp, instanceName);
             any_overrides = longname != srcModp->name();
         } else {
             // Prepare every pin before naming any, as naming a value can depend on the others:
@@ -4156,7 +4166,15 @@ class ParamVisitor final : public VNVisitor {
         VL_RESTORER(m_deferSelector);
         m_deferSelector = false;
         resolveUnlinked(nodep);
-        if (m_deferSelector) m_pendingSelectorps.push_back(nodep);
+        if (!m_deferSelector) return;
+        if (m_inGenerateCond) {
+            // The selector was diagnosed. Do not width the unresolved target
+            // through its template when the condition is folded immediately.
+            nodep->replaceWith(new AstConst{nodep->fileline(), AstConst::Unsized32{}, 0});
+            VL_DO_DANGLING(pushDeletep(nodep), nodep);
+        } else {
+            m_pendingSelectorps.push_back(nodep);
+        }
     }
 
     void resolveUnlinked(AstUnlinkedRef* nodep) {
@@ -4198,12 +4216,11 @@ class ParamVisitor final : public VNVisitor {
         }
         for (AstNode* const sp : nodep->selpList()) {
             sp->foreach([&](AstEnumItemRef* refp) {
-                if (bindSelectorEnum(refp)) return;
+                if (m_deferSelector || bindSelectorEnum(refp)) return;
                 if (m_inGenerateCond) {
                     refp->v3error("Cannot resolve hierarchical enum in generate condition");
-                } else {
-                    m_deferSelector = true;
                 }
+                m_deferSelector = true;
             });
             if (m_deferSelector) return;
             V3Const::constifyParamsEdit(sp);
@@ -4422,6 +4439,14 @@ static void foreachLiveNode(AstNetlist* rootp, const T_Func& func) {
     if (rootp->miscsp()) rootp->miscsp()->foreachAndNext(func);
 }
 
+// Mark once per pass so testing a reference does not walk the target's sibling list.
+static void markTemplateNodes(AstNetlist* rootp) {
+    for (AstNodeModule* const modp : rootp->modulespList()) {
+        if (!modp->parameterizedTemplate()) continue;
+        modp->foreach([](AstNode* nodep) { nodep->user1(true); });
+    }
+}
+
 class ParamTop final {
     // NODE STATE
     // AstNodeModule::user1 -> bool: already fixed level (temporary)
@@ -4446,21 +4471,7 @@ class ParamTop final {
         }
     }
 
-    static bool needsHierRelink(AstNetlist* rootp, AstNode* refp, AstNode* targetp) {
-        if (!targetp) return false;
-        // Nested classes share the lifetime of the enclosing specialization.
-        const auto owner = [rootp](AstNode* nodep) {
-            const AstNodeModule* modp = rootp->containingModule(nodep);
-            while (VN_IS(modp, Class) && !modp->dead() && modp->aboveLoopp()) {
-                modp = rootp->containingModule(modp->aboveLoopp());
-            }
-            return modp;
-        };
-        const AstNodeModule* const ownerp = owner(targetp);
-        if (!ownerp || !ownerp->dead() || !ownerp->parameterizedTemplate()) return false;
-        const AstNodeModule* const refOwnerp = owner(refp);
-        return !refOwnerp || !refOwnerp->dead();
-    }
+    static bool needsHierRelink(const AstNode* targetp) { return targetp && targetp->user1(); }
 
     void fixLevel(AstNodeModule* modp) {
         // Fix up level of module, based on who instantiates it
@@ -4533,14 +4544,14 @@ public:
         processor.retireTemplates(netlistp);
 
         // Let LinkDot resolve hierarchical and inherited references against live owners.
-        netlistp->clearContainingModules();
-        foreachLiveNode(netlistp, [netlistp](AstNode* const nodep) {
+        const VNUser1InUse user1InUse;  // Nodes owned by retired definitions
+        markTemplateNodes(netlistp);
+        foreachLiveNode(netlistp, [](AstNode* const nodep) {
             if (AstVarXRef* const refp = VN_CAST(nodep, VarXRef)) {
-                if (needsHierRelink(netlistp, refp, refp->varp())) refp->varp(nullptr);
+                if (needsHierRelink(refp->varp())) refp->varp(nullptr);
             } else if (AstVarRef* const refp = VN_CAST(nodep, VarRef)) {
                 // Inherited members must be looked up through the specialized base.
-                if (needsHierRelink(netlistp, refp, refp->varp())
-                    || needsHierRelink(netlistp, refp, refp->classOrPackagep())) {
+                if (needsHierRelink(refp->varp()) || needsHierRelink(refp->classOrPackagep())) {
                     refp->varp(nullptr);
                     refp->classOrPackagep(nullptr);
                 }
@@ -4548,21 +4559,21 @@ public:
                 // A qualifier in a typedef chain can still point into the unspecialized class.
                 // Keep failed specializations identifiable for LinkDot error recovery.
                 if (refp->paramsp() && V3Error::errorCount()) return;
-                if (needsHierRelink(netlistp, refp, refp->classOrPackageNodep())) {
+                if (needsHierRelink(refp->classOrPackageNodep())) {
                     refp->classOrPackageNodep(nullptr);
                 }
             } else if (AstNodeFTaskRef* const refp = VN_CAST(nodep, NodeFTaskRef)) {
-                if (needsHierRelink(netlistp, refp, refp->taskp())) {
+                if (needsHierRelink(refp->taskp())) {
                     refp->taskp(nullptr);
                     refp->classOrPackagep(nullptr);
                 }
             } else if (AstEnumItemRef* const refp = VN_CAST(nodep, EnumItemRef)) {
-                if (needsHierRelink(netlistp, refp, refp->itemp())) {
+                if (needsHierRelink(refp->itemp())) {
                     refp->itemp(nullptr);
                     refp->classOrPackagep(nullptr);
                 }
             } else if (AstModportVarRef* const refp = VN_CAST(nodep, ModportVarRef)) {
-                if (needsHierRelink(netlistp, refp, refp->varp())) refp->varp(nullptr);
+                if (needsHierRelink(refp->varp())) refp->varp(nullptr);
             }
         });
     }
@@ -4597,10 +4608,7 @@ void V3Param::finalizeDeferredParams(AstNetlist* rootp) {
 
 void V3Param::checkTemplateIsolation(AstNetlist* rootp) {
     const VNUser1InUse user1InUse;  // Marks nodes owned by original modules
-    for (AstNodeModule* const modp : rootp->modulespList()) {
-        if (!modp->parameterizedTemplate()) continue;
-        modp->foreach([](AstNode* nodep) { nodep->user1(true); });
-    }
+    markTemplateNodes(rootp);
     const auto checkNode = [](AstNode* nodep) {
         const auto check = [nodep](const AstNode* targetp, const char* field) {
             UASSERT_OBJ(!targetp || !targetp->user1(), nodep,
