@@ -1,0 +1,6 @@
+%Error: t/t_class_param_static_recur_bad.v:12:12: Exceeded maximum --module-recursion-depth of 100
+                                                : ... note: In instance 't'
+   12 |     return C#(N + 1)::f();
+      |            ^
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: Exiting due to

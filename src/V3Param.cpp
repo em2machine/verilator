@@ -2434,10 +2434,9 @@ private:
         const bool cloned = (newModp != srcModp);
         UINFO(9, "nodeDeparamCommon result: " << newModp->prettyNameQ() << " cloned=" << cloned);
 
-        // ParamVisitor skips the body of a class still marked hasGParam(), relying on it
-        // being visited through a reference instead.  A class reached only by a deferred
-        // class-scoped reference (e.g. the 'C#(V)::t' default of a type parameter that the
-        // instantiation overrides) is never visited, so record specializations here.
+        // A class reached only by a deferred class-scoped reference (e.g. the 'C#(V)::t'
+        // default of a type parameter that the instantiation overrides) is not queued
+        // through a reference, so record specializations here.
         // user2() is set once processWorkQ has elaborated the body, which needs no re-queue.
         AstClass* const newClassp = VN_CAST(newModp, Class);
         if (newClassp && !newClassp->user2()) m_specializedClassps.push_back(newClassp);
@@ -2782,9 +2781,8 @@ public:
     }
 
     void relinkEnumItem(AstEnumItemRef* refp, AstNodeModule* livep) const {
-        const auto it = m_modNameMap.find(modFlavorKey(livep, livep->name()));
-        if (it == m_modNameMap.end()) return;
-        const auto& members = it->second.m_cloneMap;
+        // Every live module or interface specialization is registered by moduleFindOrClone.
+        const CloneMap& members = m_modNameMap.at(modFlavorKey(livep, livep->name())).m_cloneMap;
         const auto item = members.find(refp->itemp());
         if (item != members.end()) refp->itemp(VN_AS(item->second, EnumItem));
     }
@@ -3783,13 +3781,8 @@ class ParamVisitor final : public VNVisitor {
                                                << nodep->someInstanceName() << "' hasGParam="
                                                << (nodep->hasGParam() ? "yes" : "no")
                                                << " dead=" << (nodep->dead() ? "yes" : "no"));
-        if (AstClass* const classp = VN_CAST(nodep, Class)) {
-            if (classp->hasGParam()) {
-                // A class in a selected generate branch now has its final lexical parent.
-                m_processor.detachTemplate(classp);
-                return;
-            }
-        }
+        UASSERT_OBJ(!VN_IS(nodep, Class) || !nodep->hasGParam(), nodep,
+                    "Class template not detached on entry to its lexical scope");
 
         if (m_iterateModule) {  // Iterating from processWorkQ
             UINFO(4, " MOD-under-MOD.  " << nodep);

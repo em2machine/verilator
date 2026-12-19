@@ -78,6 +78,12 @@ module t;
   bridge #(.EXPECT(84)) dut0 (.axi(if0));
   bridge #(.EXPECT(36)) dut1 (.axi(if1));
 
+  // The second path component is an interface port, not a local cell.
+  chkmod #(
+      .PAYLOAD_WIDTH($bits(dut0.axi.AWADDR)),
+      .EXPECT(64)
+  ) port_width ();
+
   initial begin
     #1;
     $write("*-* All Finished *-*\n");
