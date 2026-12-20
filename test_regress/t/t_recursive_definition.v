@@ -51,7 +51,14 @@ module t;
     endfunction
   endclass
 
+  class bare_default #(
+      type C = uvm_built_in_comp
+  );
+    static int count;
+  endclass
+
   typedef uvm_built_in_comp#(int) int_comp_t;
+  typedef bare_default#(int_comp_t) via_typedef_t;
   typedef narrow_default#(.C(int_comp_t)) wide_t;
   typedef narrow_default#() narrow_t;
   typedef uvm_in_order_comparator#(bit [7:0], int_comp_t) override_t;
@@ -80,6 +87,9 @@ module t;
     wide_t::count = 7;
     narrow_t::count = 9;
     `checkd(wide_t::count, 7);
+    // A bare default and an explicit alias of its default specialization share storage.
+    via_typedef_t::count = 13;
+    `checkd(bare_default#()::count, 13);
 
     $write("*-* All Finished *-*\n");
     $finish;
