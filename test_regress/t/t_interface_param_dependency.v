@@ -214,6 +214,29 @@ interface outer_if #(
 endinterface
 
 module t;
+  if (0) begin : dead
+    TEST_IF #(99) forward_if ();
+  end
+  if (1) begin : a
+    TEST_IF #(8) bus ();
+    localparam int VALUE = bus.BAR;
+    initial `checkd(VALUE, 80);
+  end
+  if (1) begin : b
+    localparam int VALUE = bus.BAR;
+    TEST_IF #(16) bus ();
+    initial `checkd(VALUE, 160);
+    if (1) begin : nested
+      localparam int PARENT = bus.BAR;
+      initial `checkd(PARENT, 160);
+    end
+  end
+  for (genvar i = 0; i < 2; ++i) begin : repeated
+    localparam int VALUE = bus.BAR;
+    TEST_IF #(i + 2) bus ();
+    initial `checkd(VALUE, (i + 2) * 10);
+  end
+
   // Both the parameter and the connection precede the interface declaration.
   localparam int FORWARD_BAR = forward_if.BAR;
   TEST_IF #(9) forward_if ();

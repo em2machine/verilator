@@ -14,39 +14,22 @@
 //
 //*************************************************************************
 // PARAM TRANSFORMATIONS:
-//   Top down traversal:
-//      For each cell:
-//          If parameterized,
-//              Determine all parameter widths, constant values.
-//              (Interfaces also matter, as if a module is parameterized
-//              this effectively changes the width behavior of all that
-//              reference the iface.)
+//   Detach definitions that elaborate on clones (templates) from the live tree.
+//   Keep classes in their enclosing template until its clone or selected generate
+//   block becomes live. Remember the lexical scope for inserting class clones.
 //
-//              Clone module cell calls, renaming with __{par1}_{par2}_...
-//              Substitute constants for cell's module's parameters.
-//              Relink pins and cell and ifacerefdtype to point to new module.
+//   Start with live roots and process their bodies top down. Expand instance
+//   arrays and fold generates before queuing the selected cells. Process interfaces
+//   before consumers and class bases before references to inherited members.
 //
-//              For interface Parent's we have the AstIfaceRefDType::cellp()
-//              pointing to this module.  If that parent cell's interface
-//              module gets parameterized, AstIfaceRefDType::cloneRelink
-//              will update AstIfaceRefDType::cellp(), and V3LinkDot will
-//              see the new interface.
+//   Specialize each request by its parameter values, types and interface bindings.
+//   Even a default request uses a clone. Relink pins to the selected specialization
+//   and propagate interface bindings through its ports. A constant or type query
+//   can require an early binding; the queue still visits the specialization's body.
 //
-//              However if a submodule's AstIfaceRefDType::ifacep() points
-//              to the old (unparameterized) interface and needs correction.
-//              To detect this we must walk all pins looking for interfaces
-//              that the parent has changed and propagate down.
-//
-//          Then process all modules called by that cell.
-//          (Cells never referenced after parameters expanded must be ignored.)
-//
-//      Arrayed instances of modules and interfaces are expanded into their
-//      elements before the above, each element knowing its position in the
-//      array (for V3Width to select its part of the port connections).
-//      Interface array ports are split into a variable for each element.
-//
-//   After we complete parameters, the varp's will be wrong (point to old module)
-//   and must be relinked.
+//   Repair references to default class members, then retire the detached templates
+//   as dead definitions. Clear stale bindings for LinkDot to resolve in the live
+//   hierarchy before V3Dead deletes the templates.
 //
 //*************************************************************************
 
@@ -347,9 +330,7 @@ public:
     }
     // Lock 'nodep' and every node below it
     void lockTree(const AstNode* nodep) {
-        if (!v3Global.opt.debugTemplateProtect()) return;
-        UASSERT_STATIC(!t_activep || t_activep == this, "Overlapping template locks");
-        t_activep = this;
+        if (t_activep != this) return;
         if (m_nodes.count(nodep)) return;  // Already covered by an enclosing template
         nodep->foreach([this](const AstNode* np) {
             const size_t size = VNType::typeInfo(np->type()).m_sizeof;
@@ -438,9 +419,8 @@ class ParamProcessor final {
     struct ClassTemplate final {
         AstNode* const m_parentp;  // Live scope receiving specializations
         const string m_scope;  // Qualified prefix before detachment
-        AstClass* m_defaultp = nullptr;  // Default specialization, if requested
     };
-    // Detached class -> lexical scope and default specialization
+    // Detached class -> lexical scope
     std::unordered_map<const AstClass*, ClassTemplate> m_classTemplates;
     std::unordered_map<const AstNode*, int> m_smallNames;  // Formal -> short name index
     // Default parameter values key:parameter name, value:default value (can be nullptr)
@@ -768,6 +748,7 @@ private:
         }
     }
     void relinkPinsByName(AstPin* startpinp, AstNodeModule* modp) {
+        if (!startpinp) return;
         std::map<const string, AstVar*> nameToPin;
         for (AstNode* const stmtp : modp->stmtspList()) {
             if (AstVar* const varp = VN_CAST(stmtp, Var)) {
@@ -1123,7 +1104,7 @@ private:
     }
 
     // Repair cloned pin bindings and invalidate links into conditional generate branches.
-    class PostCloneVisitor final : public VNVisitor {
+    class ParamPostCloneVisitor final : public VNVisitor {
         const AstNodeModule* const m_rootp;  // module being cloned
         CloneMap& m_cloneMap;  // Template members needed for hierarchical lookup
         void visit(AstEnumItem* nodep) override {
@@ -1137,49 +1118,37 @@ private:
             iterateChildren(nodep);
         }
 
-        void visit(AstCell* nodep) override {
-            UINFO(9, "PostCloneVisitor::visit " << nodep);
-            // Don't relink Pins of the AstCell as:
-            // 1. It's not possible to define module inside another module-like node, so the
-            //   situation this Visitor is fixing cannot occur
-            // 2. Recursive modules are handled elsewhere.
-            //
-            // Although, those pins may internally have pins that need relinking,
-            // so we `iterateChildren`
-            iterateChildren(nodep);
-        }
-
         void relinkPins(const AstNode* const parentp, VNList<AstPin> list,
                         bool relinkRoot = false) {
             if (parentp && (relinkRoot || parentp != m_rootp) && parentp->clonep()) {
                 for (AstPin* const pinp : list) {
-                    UINFO(9, "[PostCloneVisitor] Relinking: " << pinp);
+                    UINFO(9, "[ParamPostCloneVisitor] Relinking: " << pinp);
                     pinp->cloneRelinkGen();
                 }
             }
         }
 
         void visit(AstClassRefDType* refp) override {
-            UINFO(9, "PostCloneVisitor::visit " << refp << " parent=" << refp->classp());
+            UINFO(9, "ParamPostCloneVisitor::visit " << refp << " parent=" << refp->classp());
             relinkPins(refp->classp(), refp->paramspList());
             iterateChildren(refp);
         }
 
         void visit(AstIfaceRefDType* refp) override {
-            UINFO(9, "PostCloneVisitor::visit " << refp << " parent=" << refp->ifacep());
+            UINFO(9, "ParamPostCloneVisitor::visit " << refp << " parent=" << refp->ifacep());
             relinkPins(refp->ifacep(), refp->paramspList(), true);
             iterateChildren(refp);
         }
 
         void visit(AstClassOrPackageRef* refp) override {
-            UINFO(9,
-                  "PostCloneVisitor::visit " << refp << " parent=" << refp->classOrPackageNodep());
+            UINFO(9, "ParamPostCloneVisitor::visit " << refp
+                                                     << " parent=" << refp->classOrPackageNodep());
             relinkPins(refp->classOrPackageNodep(), refp->paramspList());
             iterateChildren(refp);
         }
 
         void visit(AstRefDType* refp) override {
-            UINFO(9, "PostCloneVisitor::visit " << refp);
+            UINFO(9, "ParamPostCloneVisitor::visit " << refp);
             relinkPins(refp->classOrPackagep(), refp->paramspList());
             iterateChildren(refp);
         }
@@ -1187,23 +1156,23 @@ private:
         void visit(AstConfigUse* nodep) override {  // LCOV_EXCL_START
             // For now this is impossible (as config with params is unsupported, but developer that
             // will implement them, should stop here and think about this edge case
-            UINFO(9, "PostCloneVisitor::visit " << nodep);
+            UINFO(9, "ParamPostCloneVisitor::visit " << nodep);
             UASSERT_OBJ(!nodep->paramsp(), nodep,
                         "Parametrized ConfigUse should be rejected by parser");
         }  // LCOV_EXCL_STOP
 
         void visit(AstNode* nodep) override { iterateChildren(nodep); }
 
-        PostCloneVisitor(AstNodeModule* modp, CloneMap& cloneMap)
+        ParamPostCloneVisitor(AstNodeModule* modp, CloneMap& cloneMap)
             : m_rootp{modp}
             , m_cloneMap{cloneMap} {
-            UINFO(9, "PostCloneVisitor::apply root=" << modp);
+            UINFO(9, "ParamPostCloneVisitor::apply root=" << modp);
             iterate(modp);
         }
 
     public:
         static void apply(AstNodeModule* modp, CloneMap& cloneMap) {
-            PostCloneVisitor{modp, cloneMap};
+            ParamPostCloneVisitor{modp, cloneMap};
         }
     };
 
@@ -1225,7 +1194,7 @@ private:
         // While clonep() is valid, relink nested pins, record enum items and unlink
         // references into generate branches that may be discarded.
         CloneMap members;
-        PostCloneVisitor::apply(newModp, members);
+        ParamPostCloneVisitor::apply(newModp, members);
 
         newModp->parameterizedTemplate(false);
 
@@ -1666,12 +1635,14 @@ private:
                                       const AstNodeModule* ownerp) {
         exprp = exprp->skipRefp();
         origp = origp->skipRefp();
-        const auto* const exprClassRefp = VN_CAST(exprp, ClassRefDType);
-        const auto* const origClassRefp = VN_CAST(origp, ClassRefDType);
+        const AstClassRefDType* const exprClassRefp = VN_CAST(exprp, ClassRefDType);
+        const AstClassRefDType* const origClassRefp = VN_CAST(origp, ClassRefDType);
         if (!exprClassRefp || !origClassRefp) return false;
-        // Fast path: the template's default clone
-        const AstClass* const defaultClonep = defaultClassp(origClassRefp->classp());
-        if (defaultClonep && defaultClonep == exprClassRefp->classp()) return true;
+        // A declared default such as Wrapper#(T) need not be Wrapper's default clone.
+        if (!origClassRefp->paramsp()
+            && defaultClassp(origClassRefp->classp()) == exprClassRefp->classp()) {
+            return true;
+        }
         // Skip the comparison when the default's $bits/$size reads another type parameter, as
         // deparameterizing it below would resolve that shared type at the wrong width (#7711).
         if (defaultParamsHaveTypeQueryOnParamType(origClassRefp)) return false;
@@ -2310,7 +2281,7 @@ private:
                 AstNode* const boundp = copyDefault(reqp->subDTypep(), classp, bindings, activeps);
                 if (!boundp) continue;
                 pinp = new AstPin{boundp->fileline(), static_cast<int>(i) + 1,
-                                  "__paramNumber" + cvtToStr(i + 1), boundp};
+                                  "__paramNumber" + std::to_string(i + 1), boundp};
                 pinp->param(true);
                 pinp->modPTypep(typep);
                 if (classOrPackageRefp) {
@@ -2441,11 +2412,6 @@ private:
         AstClass* const newClassp = VN_CAST(newModp, Class);
         if (newClassp && !newClassp->user2()) m_specializedClassps.push_back(newClassp);
 
-        // Link a class template to its default clone for later relinking of references
-        if (!any_overrides && newClassp && cloned) {
-            m_classTemplates.at(VN_AS(srcModp, Class)).m_defaultp = newClassp;
-        }
-
         for (AstNode* const stmtp : newModp->stmtspList()) {
             if (AstParamTypeDType* dtypep = VN_CAST(stmtp, ParamTypeDType)) {
                 if (VN_IS(dtypep->skipRefOrNullp(), VoidDType)) {
@@ -2465,7 +2431,7 @@ private:
         genericInterfaceVarSetup(paramsp, pinsp);
 
         // Detach the parameters from the cell; they're not relevant any longer. Defer deletion
-        // because m_cellps in ParamVisitor may still contain references below a parameter pin.
+        // because queued requests may still refer to nodes below a parameter pin.
         if (paramsp) {
             VL_DO_DANGLING(m_deleter.pushDeletep(paramsp->unlinkFrBackWithNext()), paramsp);
         }
@@ -2928,8 +2894,9 @@ public:
     }
 
     const AstClass* defaultClassp(const AstClass* classp) const {
-        const auto it = m_classTemplates.find(classp);
-        return it == m_classTemplates.end() ? nullptr : it->second.m_defaultp;
+        if (!classp->parameterizedTemplate()) return nullptr;
+        const auto it = m_modNameMap.find(modFlavorKey(classp, classp->name()));
+        return it == m_modNameMap.end() ? nullptr : VN_AS(it->second.m_modp, Class);
     }
 
     template <typename T>
@@ -3253,10 +3220,12 @@ class ParamVisitor final : public VNVisitor {
     std::vector<AstUnlinkedRef*> m_pendingSelectorps;  // Need a queued cell's enum
     std::vector<AstCell*> m_bindingCellps;  // Detect circular hierarchical pin dependencies
     bool m_deferSelector = false;  // Current path needs a binding from the queue
-    // Cells left to process (in current module), keyed by (!isIface, !inClassExtends)
-    std::multimap<std::pair<bool, bool>, AstNode*> m_cellps;
-    std::unordered_map<const AstNode*, std::string>
-        m_genHierNames;  // Maps ast nodes to generated hierarchy names
+    struct PendingCell final {
+        AstNode* const m_nodep;  // Cell or type reference to specialize
+        string m_genHierName;  // Generate path at the point of use
+    };
+    // Requests in the current module, keyed by (!isIface, !inClassExtends)
+    std::multimap<std::pair<bool, bool>, PendingCell> m_pendingCells;
     std::map<const AstRefDType*, bool>
         m_isCircular;  // Stores information whether `AstRefDType` is circular
     using VarsByName = std::unordered_map<std::string, AstVar*>;
@@ -3265,11 +3234,14 @@ class ParamVisitor final : public VNVisitor {
 
     // STATE - for current visit position (use VL_RESTORER)
     AstNodeModule* m_modp = nullptr;  // Module iterating
-    std::unordered_set<std::string> m_ifacePortNames;  // Interface port names in current module
-    std::unordered_map<std::string, AstCell*>
-        m_ifaceInstCells;  // Local interface instance cells in current module, keyed by name
-    VarsByName m_modIfaceRefs;  // Interface-ref Vars in current module, keyed by name
-    bool m_modIfaceRefsDone = false;  // m_modIfaceRefs has been gathered for m_modp
+    struct IfaceScope final {
+        AstGenBlock* const m_blockp;  // Null for the module scope
+        VarsByName m_vars;  // Direct interface declarations, including implicit cell variables
+        bool m_gathered = false;  // Scanned for forward declarations
+        explicit IfaceScope(AstGenBlock* blockp)
+            : m_blockp{blockp} {}
+    };
+    std::vector<IfaceScope> m_ifaceScopes;  // Current module and enclosing generate blocks
     string m_generateHierName;  // Generate portion of hierarchy name
     bool m_inGenerateCond = false;  // Traversing a generate condition; see iterateGenerateCond
     bool m_inClassExtends = false;  // Traversing the base of a class
@@ -3308,6 +3280,7 @@ class ParamVisitor final : public VNVisitor {
             AstNodeModule* const modp = itm->second;
             workQueue.erase(itm);
             m_processor.visitModp(modp);
+            m_ifaceScopes.emplace_back(nullptr);
             // Starting a new module, so what was learned about the last one no longer holds.
             v3Global.rootp()->clearContainingModules();
 
@@ -3327,12 +3300,7 @@ class ParamVisitor final : public VNVisitor {
                 // Iterate the body
                 {
                     VL_RESTORER(m_modp);
-                    VL_RESTORER_CLEAR(m_ifacePortNames);
-                    VL_RESTORER_CLEAR(m_ifaceInstCells);
-                    VL_RESTORER_CLEAR(m_modIfaceRefs);
-                    VL_RESTORER(m_modIfaceRefsDone);
                     m_modp = modp;
-                    m_modIfaceRefsDone = false;
                     iterateDefParams(modp->stmtsp());
                     iterateChildren(modp);
                 }
@@ -3341,20 +3309,13 @@ class ParamVisitor final : public VNVisitor {
             // Process interface cells, then non-interface cells, which may reference an interface
             // cell. Specialize the base of a class before the rest, whose parameter overrides may
             // use names it inherits.
-            while (!m_cellps.empty()) {
-                const auto itim = m_cellps.cbegin();
-                AstNode* const cellp = itim->second;
+            while (!m_pendingCells.empty()) {
+                const auto itim = m_pendingCells.begin();
+                AstNode* const cellp = itim->second.m_nodep;
+                const string genHierName = std::move(itim->second.m_genHierName);
                 // Past the references under a class base, the base is specialized
                 if (itim->first == std::make_pair(true, true)) m_processor.visitBaseQueued(false);
-                m_cellps.erase(itim);
-
-                // Consume the generated hierarchy name for the node
-                string genHierName;
-                const auto genHierIt = m_genHierNames.find(cellp);
-                if (genHierIt != m_genHierNames.end()) {
-                    genHierName = std::move(genHierIt->second);
-                    m_genHierNames.erase(genHierIt);
-                }
+                m_pendingCells.erase(itim);
 
                 AstNodeModule* srcModp = nullptr;
                 if (const AstCell* modCellp = VN_CAST(cellp, Cell)) {
@@ -3388,9 +3349,6 @@ class ParamVisitor final : public VNVisitor {
             if (!m_pendingSelectorps.empty()) {
                 VL_RESTORER(m_modp);
                 m_modp = modp;
-                VL_RESTORER_CLEAR(m_modIfaceRefs);
-                VL_RESTORER(m_modIfaceRefsDone);
-                m_modIfaceRefsDone = false;
                 for (AstUnlinkedRef* const refp : m_pendingSelectorps) {
                     VL_RESTORER(m_deferSelector);
                     m_deferSelector = false;
@@ -3398,6 +3356,7 @@ class ParamVisitor final : public VNVisitor {
                 }
                 m_pendingSelectorps.clear();
             }
+            m_ifaceScopes.pop_back();
         }
 
         m_iterateModule = false;
@@ -3507,8 +3466,7 @@ class ParamVisitor final : public VNVisitor {
                 bool isIfaceRef = false;
                 if (refp->varp() && refp->varp()->isIfaceParam()) {
                     const string refname = getRefBaseName(refp);
-                    isIfaceRef = !refname.empty()
-                                 && (m_ifacePortNames.count(refname) || localIfaceCell(refname));
+                    isIfaceRef = !refname.empty() && findIfaceVar(refname);
                 }
                 if (!isIfaceRef && !underTypeQuery) {
                     refp->v3warn(HIERPARAM, "Parameter values cannot use hierarchical values"
@@ -3746,9 +3704,6 @@ class ParamVisitor final : public VNVisitor {
 
     // A generic visitor for cells and class refs
     void visitCellOrClassRef(AstNode* nodep, bool isIface) {
-        // Must do ifaces first, so push to list and do in proper order
-        m_genHierNames.emplace(nodep, m_generateHierName);
-
         // Deparameterize iface cells early so types are available for lparams.
         if (isIface) {
             if (AstCell* const cellp = VN_CAST(nodep, Cell)) {
@@ -3763,8 +3718,10 @@ class ParamVisitor final : public VNVisitor {
         iterateChildren(nodep);
         // A generate condition is folded and deleted before the drain loop runs, so
         // queueing from one only leaves a dangling pointer.  See iterateGenerateCond.
-        if (!m_inGenerateCond)
-            m_cellps.emplace(std::make_pair(!isIface, !m_inClassExtends), nodep);
+        if (!m_inGenerateCond) {
+            m_pendingCells.emplace(std::make_pair(!isIface, !m_inClassExtends),
+                                   PendingCell{nodep, m_generateHierName});
+        }
     }
 
     // VISITORS
@@ -3831,7 +3788,7 @@ class ParamVisitor final : public VNVisitor {
                    && !nodep->skipRefp()->user2SetOnce()) {
             // The visit() function for every valid nodep->skipRefp() type below
             // must include a `user2SetOnce()` check to avoid adding duplicate
-            // nodes to m_cellps
+            // nodes to m_pendingCells
             iterate(nodep->skipRefp());
         }
         iterateChildren(nodep);
@@ -3859,14 +3816,11 @@ class ParamVisitor final : public VNVisitor {
     }
     void visit(AstCell* nodep) override {
         if (isUnexpandedArray(nodep)) {
-            const string name = nodep->name();
-            AstCell* const firstp = expandCellArray(nodep);
-            if (VN_IS(firstp->modp(), Iface)) m_ifaceInstCells.emplace(name, firstp);
+            expandCellArray(nodep);
             // The elements replaced the arrayed cell in place, so will be iterated next.
             return;
         }
         checkParamNotHierRecurse(nodep->paramsp());
-        if (VN_IS(nodep->modp(), Iface)) m_ifaceInstCells.emplace(nodep->name(), nodep);
         visitCellOrClassRef(nodep, VN_IS(nodep->modp(), Iface));
     }
     void visit(AstIfaceRefDType* nodep) override {
@@ -3885,34 +3839,41 @@ class ParamVisitor final : public VNVisitor {
         if (!VN_IS(nodep->classOrPackageNodep(), Typedef)) visitCellOrClassRef(nodep, false);
     }
 
-    // Recurse into AstGenBlock as generate blocks aren't flattened until V3Begin::debeginAll,
-    // well after V3Param runs
-    static void gatherVars(AstNode* stmtsp, bool (*matchp)(const AstVar*), VarsByName& varsr) {
-        for (AstNode* const nodep : VNList<AstNode>{stmtsp}) {
-            if (AstVar* const varp = VN_CAST(nodep, Var)) {
-                // emplace, not assign, so the first declaration of a name wins
-                if (matchp(varp)) varsr.emplace(varp->name(), varp);
-            } else if (AstGenBlock* const genp = VN_CAST(nodep, GenBlock)) {
-                gatherVars(genp->itemsp(), matchp, varsr);
+    // Search only direct declarations in each enclosing scope. A sibling generate block
+    // (including another iteration of the same loop) cannot supply a local interface.
+    AstVar* findIfaceVar(const string& name) {
+        for (auto it = m_ifaceScopes.rbegin(); it != m_ifaceScopes.rend(); ++it) {
+            if (!it->m_gathered) {
+                AstNode* const stmtsp = it->m_blockp ? it->m_blockp->itemsp() : m_modp->stmtsp();
+                for (AstNode* const stmtp : VNList<AstNode>{stmtsp}) {
+                    AstVar* const varp = VN_CAST(stmtp, Var);
+                    if (varp && varp->isIfaceRef()) it->m_vars.emplace(varp->name(), varp);
+                }
+                it->m_gathered = true;
+            }
+            const VarsByName& vars = it->m_vars;
+            if (vars.empty()) continue;
+            const auto port = vars.find(name);
+            if (port != vars.end()) return port->second;
+            const auto cell = vars.find(name + "__Viftop");
+            if (cell != vars.end()) return cell->second;
+        }
+        return nullptr;
+    }
+    // Unlike local instance lookup, a generic port exposes parameters from the
+    // selected interface's generate blocks, which V3Begin has not yet flattened.
+    static void gatherIfaceParams(AstNode* stmtsp, VarsByName& params) {
+        for (AstNode* const stmtp : VNList<AstNode>{stmtsp}) {
+            if (AstVar* const varp = VN_CAST(stmtp, Var)) {
+                if (varp->isParam()) params.emplace(varp->name(), varp);
+            } else if (AstGenBlock* const blockp = VN_CAST(stmtp, GenBlock)) {
+                gatherIfaceParams(blockp->itemsp(), params);
             }
         }
     }
-    const VarsByName& modIfaceRefs() {
-        if (!m_modIfaceRefsDone) {
-            gatherVars(
-                m_modp->stmtsp(), [](const AstVar* varp) { return varp->isIfaceRef(); },
-                m_modIfaceRefs);
-            m_modIfaceRefsDone = true;
-        }
-        return m_modIfaceRefs;
-    }
     const VarsByName& ifaceParams(AstNodeModule* ifacep) {
         const auto pair = m_ifaceParams.emplace(ifacep, VarsByName{});
-        if (pair.second) {
-            gatherVars(
-                ifacep->stmtsp(), [](const AstVar* varp) { return varp->isParam(); },
-                pair.first->second);
-        }
+        if (pair.second) gatherIfaceParams(ifacep->stmtsp(), pair.first->second);
         return pair.first->second;
     }
     // Resolve a generic-interface 'ifacePort.member' Dot left unlinked by V3LinkDot, now that
@@ -3924,11 +3885,9 @@ class ParamVisitor final : public VNVisitor {
         // Always called from visit(AstVar) inside processWorkQ()'s VL_RESTORER(m_modp) scope
         if (VL_UNCOVERABLE(!m_modp)) return nullptr;
 
-        const auto& refVars = modIfaceRefs();
-        const auto ifaceVarIt = refVars.find(lhsp->name());
-        // V3LinkDot only defers Dots whose lhs is a non-array iface-ref var, so this can't fail
-        if (VL_UNCOVERABLE(ifaceVarIt == refVars.end())) return nullptr;
-        AstVar* const ifaceVarp = ifaceVarIt->second;
+        AstVar* const ifaceVarp = findIfaceVar(lhsp->name());
+        // V3LinkDot only defers Dots whose lhs is a non-array iface-ref var.
+        if (VL_UNCOVERABLE(!ifaceVarp)) return nullptr;
         AstIfaceRefDType* const ifacerefp = VN_CAST(ifaceVarp->subDTypep(), IfaceRefDType);
         if (VL_UNCOVERABLE(!ifacerefp || !ifacerefp->ifacep())) return nullptr;
 
@@ -3975,8 +3934,10 @@ class ParamVisitor final : public VNVisitor {
                 iterate(ParamProcessor::arraySubDTypeDeepp(nodep->subDTypep()));
             }
         }
-        // Build cache of interface port names as we encounter them
-        if (nodep->isIfaceRef()) { m_ifacePortNames.insert(nodep->name()); }
+        // Array expansion may have added elements since the first forward lookup.
+        if (nodep->isIfaceRef() && m_ifaceScopes.back().m_gathered) {
+            m_ifaceScopes.back().m_vars.emplace(nodep->name(), nodep);
+        }
         iterateChildren(nodep);
         if (nodep->isParam()) {
             checkParamNotHierRecurse(nodep->valuep(), nodep->varType() == VVarType::SPECPARAM);
@@ -4038,89 +3999,43 @@ class ParamVisitor final : public VNVisitor {
         if (inTemplate(varp)) return;
         iterate(varp);
     }
-    bool bindIfaceMember(AstVarXRef* refp, AstNodeModule* livep) {
-        if (!m_processor.relinkCellMember(refp, livep)) return false;
+    void bindIfaceMember(AstVarXRef* refp, AstNodeModule* livep) {
+        if (!m_processor.relinkCellMember(refp, livep)) return;
         // An interface localparam can be needed before its body's queue turn.
         AstVar* const varp = refp->varp();
         if (varp->isParam() && varp->valuep() && !VN_IS(varp->valuep(), Const)) {
             V3Const::constifyParamsEdit(varp);
             cleanTwoStateParamValue(varp);
         }
-        return true;
     }
 
-    // The declaration can follow its use. The implicit interface variable carries
-    // the cell binding, including the first element after array expansion.
-    AstCell* localIfaceCell(const string& name) {
-        const auto it = m_ifaceInstCells.find(name);
-        if (it != m_ifaceInstCells.end()) return it->second;
-        const auto& vars = modIfaceRefs();
-        if (vars.empty()) return nullptr;
-        const auto varIt = vars.find(name + "__Viftop");
-        if (varIt == vars.end()) return nullptr;
-        const AstIfaceRefDType* const dtypep
-            = VN_CAST(varIt->second->subDTypep()->elemDTypep(), IfaceRefDType);
-        if (!dtypep || !dtypep->cellp()) return nullptr;
-        AstCell* const cellp = dtypep->cellp();
-        if (isUnexpandedArray(cellp)) return nullptr;
-        m_ifaceInstCells.emplace(name, cellp);
-        return cellp;
-    }
-
-    // Unlike a connected port, a top interface port has no parent pin to retarget
-    // its member references before a type query in a generate condition.
-    void bindTopIfaceMember(AstVarXRef* refp) {
-        if (!m_modp->isTop() || !refp->varp() || refp->dotted().empty()
-            || refp->dotted().find('.') != string::npos)
-            return;
-        const auto& ports = modIfaceRefs();
-        if (ports.empty()) return;
-        const auto it = ports.find(AstNode::nameNoArray(refp->dotted()));
-        if (it == ports.end()) return;
+    void bindIfaceRef(AstVarXRef* refp) {
+        const string& dotted = refp->dotted();
+        if (!refp->varp() || dotted.empty() || dotted.find('.') != string::npos) return;
+        AstVar* varp = findIfaceVar(dotted);
+        if (!varp && dotted.find("__BRA__") != string::npos) {
+            varp = findIfaceVar(AstNode::nameNoArray(dotted));
+        }
+        if (!varp) return;
         AstIfaceRefDType* const typep
-            = VN_CAST(ParamProcessor::arraySubDTypeDeepp(it->second->subDTypep()), IfaceRefDType);
-        if (!typep || typep->cellp() || !typep->ifacep()) return;
-        AstNodeModule* const livep
-            = ensureSpecialized(typep, typep->ifacep(), m_modp, m_modp->someInstanceName());
-        bindIfaceMember(refp, livep);
+            = VN_CAST(ParamProcessor::arraySubDTypeDeepp(varp->subDTypep()), IfaceRefDType);
+        if (!typep) return;
+        const string path = m_modp->someInstanceName() + m_generateHierName;
+        if (AstCell* const cellp = typep->cellp()) {
+            if (isUnexpandedArray(cellp)) return;
+            if (refp->varp()->isParam() && varp->isIfaceArraySplit()
+                && dotted.find("__BRA__") == string::npos) {
+                refp->dotted(cellp->name());
+            }
+            if (cellp->modp()->parameterizedTemplate() && !readyForEarlyBinding(cellp)) return;
+            bindIfaceMember(refp, ensureSpecialized(cellp, cellp->modp(), m_modp, path));
+        } else if (typep->ifacep() && (m_modp->isTop() || refp->varp()->isParam())) {
+            // Top ports have no parent pin to retarget even non-parameter type queries.
+            bindIfaceMember(refp, ensureSpecialized(typep, typep->ifacep(), m_modp, path));
+        }
     }
 
-    void visit(AstVarXRef* nodep) override {
-        bindTopIfaceMember(nodep);
-        // Check to see if the scope is just an interface because interfaces are special
-        const string dotted = nodep->dotted();
-        if (!dotted.empty() && nodep->varp() && nodep->varp()->isParam()) {
-            const AstNode* backp = nodep;
-            while ((backp = backp->backp())) {
-                if (VN_IS(backp, NodeModule)) {
-                    UINFO(9, "Hit module boundary, done looking for interface");
-                    break;
-                }
-                if (const AstVar* const varp = VN_CAST(backp, Var)) {
-                    if (!varp->isIfaceRef()) continue;
-                    // Through all dimensions of an array
-                    AstIfaceRefDType* const ifacerefp
-                        = VN_CAST(varp->subDTypep()->elemDTypep(), IfaceRefDType);
-                    if (!ifacerefp || ifacerefp->cellp() || !ifacerefp->ifacep()
-                        || dotted != varp->name())
-                        continue;
-                    AstNodeModule* const livep
-                        = ensureSpecialized(ifacerefp, ifacerefp->ifacep(), m_modp,
-                                            m_modp->someInstanceName() + m_generateHierName);
-                    if (bindIfaceMember(nodep, livep)) return;
-                }
-            }
-        }
-        if (!nodep->varp() || dotted.empty() || dotted.find('.') != string::npos) return;
-        if (AstCell* const cellp = localIfaceCell(dotted)) {
-            if (nodep->varp()->isParam() && cellp->arrayIdx() >= 0) nodep->dotted(cellp->name());
-            if (!cellp->modp()->parameterizedTemplate() || readyForEarlyBinding(cellp)) {
-                AstNodeModule* const livep = ensureSpecialized(
-                    cellp, cellp->modp(), m_modp, m_modp->someInstanceName() + m_generateHierName);
-                bindIfaceMember(nodep, livep);
-            }
-        }
-    }
+    void visit(AstVarXRef* nodep) override { bindIfaceRef(nodep); }
     void visit(AstDot* nodep) override {
         iterate(nodep->lhsp());
         // Check if it is a reference to a field of a parameterized class.
@@ -4190,7 +4105,7 @@ class ParamVisitor final : public VNVisitor {
 
         if (varxrefp) {
             varxrefp->dotted(m_unlinkedTxt);
-            bindTopIfaceMember(varxrefp);
+            bindIfaceRef(varxrefp);
         } else if (taskrefp) {
             taskrefp->dotted(m_unlinkedTxt);
         } else {
@@ -4259,7 +4174,7 @@ class ParamVisitor final : public VNVisitor {
 
     // Traverse a generate condition (if/case expression, for init/cond/inc).
     //
-    // m_cellps assumes a queued ref outlives the drain loop, which holds elsewhere
+    // m_pendingCells assumes a queued ref outlives the drain loop, which holds elsewhere
     // because deletion is deferred.  A generate condition doesn't defer and folds
     // immediately, so we can't queue. Anything queued here would be left dangling.
     // Refs in the surviving arm are queued when it is recursed.
@@ -4327,11 +4242,13 @@ class ParamVisitor final : public VNVisitor {
         } else {
             VL_RESTORER_COPY(m_generateHierName);
             m_generateHierName += "." + nodep->prettyName();
+            m_ifaceScopes.emplace_back(nodep);
             // Selected and unrolled blocks now have their final owner. An earlier sibling
             // can specialize a class before traversal reaches its declaration.
             m_processor.detachClasses(nodep->itemsp());
             iterateDefParams(nodep->itemsp());
             iterateChildren(nodep);
+            m_ifaceScopes.pop_back();
         }
     }
     void visit(AstGenFor* nodep) override {  // LCOV_EXCL_LINE

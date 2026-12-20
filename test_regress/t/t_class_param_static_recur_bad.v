@@ -14,5 +14,5 @@ class C #(
 endclass
 
 module t;
-  initial $display("%d", C#(2)::f());
+  initial $display("%0d", C#(2)::f());
 endmodule
