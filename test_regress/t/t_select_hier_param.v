@@ -1,6 +1,7 @@
 // DESCRIPTION: Verilator: Hierarchical parameters as generate array indices
 //
 // This file ONLY is placed under the Creative Commons Public Domain.
+// SPDX-FileCopyrightText: 2026 Eric Mejdrich
 // SPDX-License-Identifier: CC0-1.0
 
 module bar #(

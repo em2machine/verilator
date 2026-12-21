@@ -1,0 +1,6 @@
+%Error: t/t_select_hier_param_bad.v:30:40: Cannot resolve constant selection inside dotted reference
+                                         : ... note: In instance 't'
+   30 |   initial $display("%d", bank[m.u.IDX].VALUE);
+      |                                        ^~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: Exiting due to
