@@ -1,6 +1,6 @@
-%Error: t/t_enum_param_xref_generate_bad.v:19:23: Cannot resolve hierarchical enum in generate condition
+%Error: t/t_enum_param_xref_generate_bad.v:23:23: Cannot resolve hierarchical enum in generate condition
                                                 : ... note: In instance 't'
-   19 |   if ($bits(x.beats[x.IDX].data) == 1) begin : g
+   23 |   if ($bits(x.beats[x.IDX].data) == 1) begin : g
       |                       ^~~
         ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
 %Error: Exiting due to

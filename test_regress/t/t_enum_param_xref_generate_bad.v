@@ -8,13 +8,17 @@ interface bus_if;
   logic data;
 endinterface
 
-module child #(int K = 1) (bus_if port_if);
+module child #(
+    int K = 1
+) (
+    bus_if port_if
+);
   typedef enum int {IDX = K} sel_t;
   bus_if beats[2] ();
 endmodule
 
 module t;
-  // The forward connection delays specialization past generate folding.
+  // The forward interface connection prevents resolving x.IDX in a generate condition.
   child #(.K(0)) x (.port_if(later));
   if ($bits(x.beats[x.IDX].data) == 1) begin : g
   end

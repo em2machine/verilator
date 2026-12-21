@@ -27,7 +27,9 @@ class Class2 #(
   endfunction
 endclass
 
-class Outer #(int P = 3);
+class Outer #(
+    int P = 3
+);
   static function int value();
     return P;
   endfunction

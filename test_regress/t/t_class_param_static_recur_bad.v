@@ -7,7 +7,7 @@
 class C #(
     parameter int N = 1
 );
-  // At the recursion limit the qualifier has no specialization to link.
+  // Unbounded recursive class specialization should hit the recursion depth limit.
   static function int f();
     return C#(N + 1)::f();
   endfunction

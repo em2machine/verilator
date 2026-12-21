@@ -484,7 +484,7 @@ class ParamProcessor final {
     }
 
     template <typename T_Cons>
-    string consItemsString(const T_Cons* consp) {
+    string consItemsString(const T_Cons* consp) const {
         string key = "{";
         for (const auto* const itemp : consp->itemspList()) {
             if (itemp->keyp()) key += paramValueString(itemp->keyp()) + ":";
@@ -493,7 +493,7 @@ class ParamProcessor final {
         if (consp->defaultp()) key += "default:" + paramValueString(consp->defaultp()) + ",";
         return key + "}";
     }
-    string paramValueString(const AstNode* nodep) {
+    string paramValueString(const AstNode* nodep) const {
         if (const AstRefDType* const refp = VN_CAST(nodep, RefDType)) {
             nodep = refp->skipRefToNonRefp();
         }
@@ -638,7 +638,7 @@ class ParamProcessor final {
         return key;
     }
     // As paramValueString(), for the element or key type of a container
-    string paramElemString(const AstNodeDType* dtypep) {
+    string paramElemString(const AstNodeDType* dtypep) const {
         // Unlike at the top of a value, a class may be yet to be specialized, so just name it
         const AstClassRefDType* const classRefp
             = VN_CAST(dtypep->skipRefToNonRefp(), ClassRefDType);
@@ -818,10 +818,13 @@ private:
                                                                 const string& name) {
         return {VN_IS(srcModp, Class) ? srcModp : nullptr, name};
     }
-    // Whether 'modp' is the clone that elaborates the default parameters of 'srcModp'
-    bool isDefaultClone(const AstNodeModule* modp, const AstNodeModule* srcModp) const {
+    const AstNodeModule* findDefaultClone(const AstNodeModule* srcModp) const {
+        if (!srcModp || !srcModp->parameterizedTemplate()) return nullptr;
         const auto it = m_modNameMap.find(modFlavorKey(srcModp, srcModp->name()));
-        return it != m_modNameMap.end() && it->second.m_modp == modp;
+        return it == m_modNameMap.end() ? nullptr : it->second.m_modp;
+    }
+    bool isDefaultClone(const AstNodeModule* modp, const AstNodeModule* srcModp) const {
+        return modp && findDefaultClone(srcModp) == modp;
     }
     bool moduleExists(const AstNodeModule* srcModp, const string& modName) const {
         if (m_allModuleNames.find(modName) != m_allModuleNames.end()) return true;
@@ -1640,7 +1643,7 @@ private:
         if (!exprClassRefp || !origClassRefp) return false;
         // A declared default such as Wrapper#(T) need not be Wrapper's default clone.
         if (!origClassRefp->paramsp()
-            && defaultClassp(origClassRefp->classp()) == exprClassRefp->classp()) {
+            && isDefaultClone(exprClassRefp->classp(), origClassRefp->classp())) {
             return true;
         }
         // Skip the comparison when the default's $bits/$size reads another type parameter, as
@@ -2735,8 +2738,9 @@ public:
             // VMemberMap does not index modules. Hierarchical module parameters
             // are rare and may include localparams, not just cloned pin formals.
             for (AstNode* const stmtp : livep->stmtspList()) {
-                if (VN_IS(stmtp, Var) && stmtp->name() == refp->name()) {
-                    varp = VN_AS(stmtp, Var);
+                AstVar* const candp = VN_CAST(stmtp, Var);
+                if (candp && candp->name() == refp->name()) {
+                    varp = candp;
                     break;
                 }
             }
@@ -2746,7 +2750,7 @@ public:
         return true;
     }
 
-    void relinkEnumItem(AstEnumItemRef* refp, AstNodeModule* livep) const {
+    void relinkEnumItem(AstEnumItemRef* refp, const AstNodeModule* livep) const {
         // Every live module or interface specialization is registered by moduleFindOrClone.
         const CloneMap& members = m_modNameMap.at(modFlavorKey(livep, livep->name())).m_cloneMap;
         const auto item = members.find(refp->itemp());
@@ -2893,17 +2897,11 @@ public:
         return it == m_classTemplates.end() ? classp->dtypeNameScope() : it->second.m_scope;
     }
 
-    const AstClass* defaultClassp(const AstClass* classp) const {
-        if (!classp->parameterizedTemplate()) return nullptr;
-        const auto it = m_modNameMap.find(modFlavorKey(classp, classp->name()));
-        return it == m_modNameMap.end() ? nullptr : VN_AS(it->second.m_modp, Class);
-    }
-
     template <typename T>
     T* defaultCloneMember(const T* memberp) {
         const AstClass* const templatep = AstNode::cast<AstClass>(memberp->aboveLoopp());
         if (!templatep || !templatep->hasGParam()) return nullptr;
-        const AstClass* const clonep = defaultClassp(templatep);
+        const AstClass* const clonep = VN_CAST(findDefaultClone(templatep), Class);
         if (!clonep) return nullptr;
         T* const newp = AstNode::cast<T>(m_memberMap.findMember(clonep, memberp->name()));
         UASSERT_OBJ(newp, memberp, "Default clone lacks member");
@@ -3544,7 +3542,8 @@ class ParamVisitor final : public VNVisitor {
     AstNodeModule* bindPinPath(AstNodeModule* parentp, const string& path) {
         // Resolve each child in its live parent, so a forward query such as
         // $bits(mid.inner.sig) sees the overrides on both instances.
-        for (size_t start = 0;;) {
+        size_t start = 0;
+        while (true) {
             const size_t dot = path.find('.', start);
             const string name = path.substr(start, dot - start);
             AstCell* const cellp = findDirectCell(parentp, name);
@@ -3596,24 +3595,26 @@ class ParamVisitor final : public VNVisitor {
         // A connected modport may already have supplied the live parameter.
         // Defer only references that still need binding in the parent scope.
         return !cellp->paramsp() || !cellp->paramsp()->existsAndNext([](const AstVarXRef* refp) {
-            if (!refp->varp() || !refp->varp()->isIfaceParam()) return false;
-            return inTemplate(refp->varp());
+            AstVar* const varp = refp->varp();
+            return varp && varp->isIfaceParam() && inTemplate(varp);
         });
     }
 
     void specializeNestedIfaceCells(AstNodeModule* ifaceModp) {
         for (AstNode* stmtp = ifaceModp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
-            AstCell* const cellp = VN_CAST(stmtp, Cell);
+            AstCell* cellp = VN_CAST(stmtp, Cell);
             if (!cellp || !VN_IS(cellp->modp(), Iface)
                 || !cellp->modp()->parameterizedTemplate()) {
                 continue;
             }
             // A sibling can connect to an element before this interface's queue turn.
             // Expand first; never consume the pins on the unsplit array.
-            if (isUnexpandedArray(cellp)) { stmtp = expandCellArray(cellp); }
-            AstCell* const elementp = VN_AS(stmtp, Cell);
-            if (!readyForEarlyBinding(elementp)) continue;
-            AstNodeModule* const livep = ensureSpecialized(elementp, elementp->modp(), ifaceModp,
+            if (isUnexpandedArray(cellp)) {
+                cellp = expandCellArray(cellp);
+                stmtp = cellp;
+            }
+            if (!readyForEarlyBinding(cellp)) continue;
+            AstNodeModule* const livep = ensureSpecialized(cellp, cellp->modp(), ifaceModp,
                                                            ifaceModp->someInstanceName());
             if (!livep) continue;
             // A sibling may need the nested types before the queue reaches this interface.
@@ -4116,11 +4117,9 @@ class ParamVisitor final : public VNVisitor {
     }
     void visit(AstCellArrayRef* nodep) override {
         // A nested path such as y[1].a[y[1].IDX] needs its own index resolved first.
-        for (AstNode* sp = nodep->selp(); sp;) {
-            AstNode* const nextp = sp->nextp();
+        for (AstNode* const sp : nodep->selpList()) {
             if (AstUnlinkedRef* const nestedp = VN_CAST(sp, UnlinkedRef)) resolveUnlinked(nestedp);
             if (m_deferSelector) return;
-            sp = nextp;
         }
         for (AstNode* const sp : nodep->selpList()) {
             sp->foreach([&](AstEnumItemRef* refp) {

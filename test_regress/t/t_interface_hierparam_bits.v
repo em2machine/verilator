@@ -46,11 +46,15 @@ module bridge #(
   ) u_single ();
 endmodule
 
-module inner #(parameter int W = 1);
+module inner #(
+    parameter int W = 1
+);
   logic [W-1:0] sig;
 endmodule
 
-module mid #(parameter int W = 2);
+module mid #(
+    parameter int W = 2
+);
   inner #(.W(W + 1)) u_in ();
 endmodule
 

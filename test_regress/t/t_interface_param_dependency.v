@@ -205,7 +205,7 @@ interface outer_if #(
 );
   localparam int M = N;
   TEST_IF nested ();
-  TEST_IF arrayed [M] ();
+  TEST_IF arrayed[M] ();
   initial begin
     `checkd(inner.BAR, 80);
     `checkd(nested.BAR, 10);
