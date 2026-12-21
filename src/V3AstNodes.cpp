@@ -1092,11 +1092,18 @@ string AstClass::dtypeName(bool full) const {
 }
 string AstClass::dtypeNameCalc(bool full, const string& scope) const {
     // A parameter may lead back to the class, which is then named without parameters
-    if (m_dtypeNameBusy) return scope + dtypeNameClass(this);
-    m_dtypeNameBusy = true;
-    const string name = scope + dtypeNameClass(this) + dtypeNameParams(this, full);
-    m_dtypeNameBusy = false;
-    return name;
+    struct Frame final {
+        const AstClass* classp;
+        const Frame* prevp;
+    };
+    static thread_local const Frame* t_activep = nullptr;
+    for (const Frame* fp = t_activep; fp; fp = fp->prevp) {
+        if (fp->classp == this) return scope + dtypeNameClass(this);
+    }
+    const Frame frame{this, t_activep};
+    VL_RESTORER(t_activep);
+    t_activep = &frame;
+    return scope + dtypeNameClass(this) + dtypeNameParams(this, full);
 }
 void AstClass::dtypeNameFreeze() {
     m_dtypeNameFull = dtypeName(true);
