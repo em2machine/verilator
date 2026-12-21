@@ -42,6 +42,13 @@ class WidthRemoveVisitor final : public VNVisitor {
     }
 
     // VISITORS
+    void visit(AstIfaceRefDType* nodep) override {
+        // Only full width cleanup sees the final binding, not a parameter template.
+        if (nodep->isVirtual()) {
+            if (AstIface* const ifacep = nodep->ifaceViaCellp()) ifacep->setHasVirtualRef();
+        }
+        iterateChildren(nodep);
+    }
     void visit(AstSigned* nodep) override {
         VL_DO_DANGLING(replaceWithSignedVersion(nodep, nodep->lhsp()->unlinkFrBack()), nodep);
     }

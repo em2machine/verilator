@@ -46,7 +46,25 @@ module bridge #(
   ) u_single ();
 endmodule
 
+module inner #(
+    parameter int W = 1
+);
+  logic [W-1:0] sig;
+endmodule
+
+module mid #(
+    parameter int W = 2
+);
+  inner #(.W(W + 1)) u_in ();
+endmodule
+
 module t;
+  chkmod #(
+      .PAYLOAD_WIDTH($bits(u_mid.u_in.sig)),
+      .EXPECT(14)
+  ) nested_width ();
+  mid #(.W(13)) u_mid ();
+
   axi_if #(
       .ID_W(12),
       .ADDR_W(64)
@@ -56,8 +74,19 @@ module t;
       .ADDR_W(16)
   ) if1 ();  // 12 + 16 + 8 = 36
 
+  chkmod #(
+      .PAYLOAD_WIDTH($bits(if0.AWADDR)),
+      .EXPECT(64)
+  ) local_width ();
+
   bridge #(.EXPECT(84)) dut0 (.axi(if0));
   bridge #(.EXPECT(36)) dut1 (.axi(if1));
+
+  // The second path component is an interface port, not a local cell.
+  chkmod #(
+      .PAYLOAD_WIDTH($bits(dut0.axi.AWADDR)),
+      .EXPECT(64)
+  ) port_width ();
 
   initial begin
     #1;

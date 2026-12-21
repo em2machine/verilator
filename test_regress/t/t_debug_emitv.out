@@ -1825,21 +1825,6 @@ class ClsExt extends Cls;
         new();
     endfunction
 endclass
-class ClsParam__Tz7d09f080_P2;
-    bit pval;
-    bit tq[$];
-    localparam int PP = 32'sh2;
-    function new();
-    endfunction
-endclass
-class ClsParam2__Tzc7cce3e0_P1_PB2;
-    byte a;
-    bit b;
-    int c;
-    localparam int SUM = 32'h3;
-    function new();
-    endfunction
-endclass
 function int rand_restricted(input Cls obj, input int member);
     begin : label9
         rand_restricted = obj.randomize() with (
@@ -1857,6 +1842,21 @@ class ClsParamExt extends ClsParam__Tz7d09f080_P2;
         new();
     endfunction
 endclass
+class ClsParam__Tz7d09f080_P2;
+    bit pval;
+    bit tq[$];
+    localparam int PP = 32'sh2;
+    function new();
+    endfunction
+endclass
+class ClsParam2__Tzc7cce3e0_P1_PB2;
+    byte a;
+    bit b;
+    int c;
+    localparam int SUM = 32'h3;
+    function new();
+    endfunction
+endclass
 class \Cls.c__Tzc7cce3e0_P2 ;
     byte \m.m ;
     task \t.k (input int \a.a );
@@ -1867,6 +1867,18 @@ class \Cls.c__Tzc7cce3e0_P2 ;
 endclass
 package __Vconstpool;
     const string CONSARRAY_0[1:0] = '{0:"ZERO", 1:"ONE"};
+endpackage
+package escapes;
+    typedef enum int{
+        ESC_A = 32'h0,
+        ESC_B = 32'h1
+    } esc_e;
+endpackage
+package \esc.pkg ;
+    localparam int \esc.lp  = 32'sh1;
+endpackage
+package p;
+    logic pkgvar;
 endpackage
 interface Iface;
     input logic clk;
@@ -1922,20 +1934,15 @@ module seq_event;
         ???? // FIREEVENT
         __VseqEvent_h9d9f741d__0end
 endmodule
-program pgm_reactive;
-initial begin
-    #1;
-end
-endprogram
-package escapes;
-    typedef enum int{
-        ESC_A = 32'h0,
-        ESC_B = 32'h1
-    } esc_e;
-endpackage
-package \esc.pkg ;
-    localparam int \esc.lp  = 32'sh1;
-endpackage
+module param_mod__Tzc7cce3e0_P3;
+    parameter int PW = 32'sh3;
+    input byte pin;
+    output logic [2:0]  pout;
+    typedef byte pt_alias_t;
+    byte pt_var;
+    assign pt_var = pin;
+    assign pout = pt_var[2:0];
+endmodule
 module escapes;
     import "DPI-C" esc_dpi = function int \$esc_dpi (input 
                                                      int \i.n );
@@ -2077,18 +2084,11 @@ module escapes;
     \cg.g  \cg.i ;
     \cg.i  = new();
 endmodule
-package p;
-    logic pkgvar;
-endpackage
-module param_mod__Tzc7cce3e0_P3;
-    parameter int PW = 32'sh3;
-    input byte pin;
-    output logic [2:0]  pout;
-    typedef byte pt_alias_t;
-    byte pt_var;
-    assign pt_var = pin;
-    assign pout = pt_var[2:0];
-endmodule
+program pgm_reactive;
+initial begin
+    #1;
+end
+endprogram
 package std;
     class process;
         typedef enum int{

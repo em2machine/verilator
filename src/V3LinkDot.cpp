@@ -203,6 +203,7 @@ private:
     static LinkDotState* s_errorThisp;  // Last self, for error reporting only
 
     // MEMBERS
+    VNDeleter m_deleter;  // Synthetic top interface cells must outlive m_syms
     VSymGraph m_syms;  // Symbol table by hierarchy
     VSymGraph m_mods;  // Symbol table of all module names
     VSymEnt* m_dunitEntp = nullptr;  // $unit entry
@@ -329,6 +330,16 @@ public:
         const VSymEnt* const foundp = m_mods.rootp()->findIdFallback(modName);
         return foundp ? VN_AS(foundp->nodep(), NodeModule) : nullptr;
     }
+    // A plain interface port starts as a type name. A nearer declaration hides
+    // the interface, except for the variable being declared (e.g. "ifc ifc").
+    AstIface* findIfaceType(AstRefDType* refp, const AstNode* declp) {
+        if (refp->classOrPackagep() || !existsNodeSym(refp)) return nullptr;
+        for (VSymEnt* symp = getNodeSym(refp); symp; symp = symp->fallbackp()) {
+            const VSymEnt* const foundp = symp->findIdFlat(refp->name());
+            if (foundp && foundp->nodep() != declp) return VN_CAST(foundp->nodep(), Iface);
+        }
+        return VN_CAST(findModuleSym(refp->name()), Iface);
+    }
     void readModNames() {
         // Look at all modules, and store pointers to all module names
         for (AstNodeModule* const nodep : v3Global.rootp()->modulespList()) {
@@ -448,6 +459,8 @@ public:
         return symp;
     }
     VSymEnt* insertTopIface(AstCell* nodep, const string& scopename) {
+        UASSERT_OBJ(!nodep->backp(), nodep, "Synthetic top interface cell should be unlinked");
+        m_deleter.pushDeletep(nodep);
         VSymEnt* const symp = new VSymEnt{&m_syms, nodep};
         UINFO(9, "      INSERTtopiface se" << cvtToHex(symp) << "  " << scopename << " " << nodep);
         symp->parentp(rootEntp());  // Needed so backward search can find name of top module
@@ -1393,54 +1406,40 @@ class LinkDotFindVisitor final : public VNVisitor {
             UINFO(8, "Top Module: " << modp);
             m_scope = "TOP";
 
-            if (!m_statep->forScopeCreation() && v3Global.opt.topIfacesSupported()) {
-                for (AstNode* const subnodep : modp->stmtspList()) {
-                    if (AstVar* const varp = VN_CAST(subnodep, Var)) {
-                        if (varp->isIfaceRef()) {
-                            const AstNodeDType* const subtypep = varp->subDTypep();
-                            const AstIfaceRefDType* ifacerefp = nullptr;
-                            if (VN_IS(subtypep, IfaceRefDType)) {
-                                ifacerefp = VN_AS(varp->subDTypep(), IfaceRefDType);
-                            } else if (VN_IS(subtypep, BracketArrayDType)) {
-                                const AstBracketArrayDType* const arrp
-                                    = VN_AS(subtypep, BracketArrayDType);
-                                const AstNodeDType* const arrsubtypep = arrp->subDTypep();
-                                if (VN_IS(arrsubtypep, IfaceRefDType)) {
-                                    ifacerefp = VN_AS(arrsubtypep, IfaceRefDType);
-                                }
-                            } else if (VN_IS(subtypep, UnpackArrayDType)) {
-                                const AstUnpackArrayDType* const arrp
-                                    = VN_AS(subtypep, UnpackArrayDType);
-                                const AstNodeDType* const arrsubtypep = arrp->subDTypep();
-                                if (VN_IS(arrsubtypep, IfaceRefDType)) {
-                                    ifacerefp = VN_AS(arrsubtypep, IfaceRefDType);
-                                }
-                            }
+            m_curSymp = m_modSymp = m_statep->insertTopCell(modp, m_scope);
+            iterate(modp);
 
-                            if (ifacerefp && !ifacerefp->cellp()) {
-                                // A dummy cell to keep the top level interface alive and correctly
-                                // optimized for default parameter values
-                                AstCell* ifacecellp
-                                    = new AstCell{nodep->fileline(),
-                                                  nodep->fileline(),
-                                                  modp->name() + "__02E" + varp->name(),
-                                                  ifacerefp->ifaceName(),
-                                                  nullptr,
-                                                  nullptr,
-                                                  nullptr};
-                                ifacecellp->modp(ifacerefp->ifacep());
-                                m_curSymp = m_modSymp
-                                    = m_statep->insertTopIface(ifacecellp, m_scope);
-                                iterate(ifacecellp);
-                                VL_DO_DANGLING(pushDeletep(ifacecellp), ifacecellp);
-                            }
+            if (!m_statep->forScopeCreation() && v3Global.opt.topIfacesSupported()) {
+                // Look up plain ports after populating the top's lexical scope, but
+                // before uninstantiated interfaces are marked dead.
+                for (AstNode* const subnodep : modp->stmtspList()) {
+                    AstVar* const varp = VN_CAST(subnodep, Var);
+                    if (!varp) continue;
+                    AstIface* ifacep = nullptr;
+                    if (varp->isIfaceRef()) {
+                        const AstIfaceRefDType* const refp
+                            = LinkDotState::ifaceRefFromArray(varp->subDTypep());
+                        if (refp && !refp->cellp()) ifacep = refp->ifacep();
+                    } else if (m_statep->forPrimary() && varp->isIO()) {
+                        // Peel array dimensions without following the unresolved type name.
+                        AstNodeDType* const elemTypep = varp->subDTypep()->elemDTypep(false);
+                        if (AstRefDType* const refp = VN_CAST(elemTypep, RefDType)) {
+                            ifacep = m_statep->findIfaceType(refp, varp);
                         }
                     }
+                    if (!ifacep) continue;
+                    AstCell* const cellp = new AstCell{nodep->fileline(),
+                                                       nodep->fileline(),
+                                                       modp->name() + "__02E" + varp->name(),
+                                                       ifacep->name(),
+                                                       nullptr,
+                                                       nullptr,
+                                                       nullptr};
+                    cellp->modp(ifacep);
+                    m_curSymp = m_modSymp = m_statep->insertTopIface(cellp, m_scope);
+                    iterate(cellp);
                 }
             }
-
-            m_curSymp = m_modSymp = m_statep->insertTopCell(modp, m_scope);
-            { iterate(modp); }
 
             m_scope = "";
             m_curSymp = m_modSymp = nullptr;
@@ -1544,6 +1543,7 @@ class LinkDotFindVisitor final : public VNVisitor {
     }
 
     void visit(AstClass* nodep) override {  // FindVisitor::
+        if (nodep->dead()) return;
         UASSERT_OBJ(m_curSymp, nodep, "Class not under module/package/$unit");
         UINFO(8, "   " << nodep);
         VL_RESTORER_COPY(m_scope);
@@ -1560,9 +1560,8 @@ class LinkDotFindVisitor final : public VNVisitor {
             VSymEnt* const upperSymp = m_curSymp;
             m_scope = m_scope + "." + nodep->name();
             m_classOrPackagep = nodep;
-            // A template V3Param kept after an error must not hide its default clone.
-            m_curSymp = m_modSymp = m_statep->insertBlock(
-                upperSymp, nodep->dead() ? "" : nodep->name(), nodep, m_classOrPackagep);
+            m_curSymp = m_modSymp
+                = m_statep->insertBlock(upperSymp, nodep->name(), nodep, m_classOrPackagep);
             m_statep->insertMap(m_curSymp, m_scope);
             UINFO(9, "New module scope " << m_curSymp);
             //
@@ -2580,52 +2579,19 @@ class LinkDotFindIfaceVisitor final : public VNVisitor {
     LinkDotState* const m_statep;  // State to pass between visitors, including symbol table
     AstNode* m_declp = nullptr;  // Current declaring object that may soon contain IfaceRefDType
 
-    // METHODS
-    const VSymEnt* findNonDeclSym(VSymEnt* symp, const string& name) {
-        // Find if there is a symbol of given name, ignoring the node that is declaring
-        // it (m_declp) itself.  Thus if searching for "ifc" (an interface):
-        //
-        // module x;  // Finishes here and finds the typedef
-        //   typedef foo ifc;
-        //   ifc ifc;   // symp starts pointing here, but matches m_declp
-        while (symp) {
-            const VSymEnt* const foundp = symp->findIdFlat(name);
-            if (foundp && foundp->nodep() != m_declp) return foundp;
-            symp = symp->fallbackp();
-        }
-        return nullptr;
-    }
-
     // VISITORS
     void visit(AstRefDType* nodep) override {  // FindIfaceVisitor::
-        if (m_statep->forPrimary() && !nodep->classOrPackagep()) {
-            UINFO(9, "  FindIfc: " << nodep);
-            // If under a var, ignore the var itself as might be e.g. "intf intf;"
-            // Critical tests:
-            //   t_interface_param_genblk.v  // Checks this does make interface
-            //   t_interface_hidden.v  // Checks this doesn't making interface when hidden
-            if (m_statep->existsNodeSym(nodep)) {
-                VSymEnt* symp = m_statep->getNodeSym(nodep);
-                const VSymEnt* foundp = findNonDeclSym(symp, nodep->name());
-                AstNode* foundNodep = nullptr;
-                // This: v4make test_regress/t/t_interface_param_genblk.py --debug
-                // --debugi-V3LinkDot 9 Passes with this commented out:
-                if (foundp) foundNodep = foundp->nodep();
-                if (!foundNodep) foundNodep = m_statep->findModuleSym(nodep->name());
-                if (foundNodep) UINFO(9, "    Ifc foundNodep " << foundNodep);
-                if (AstIface* const defp = VN_CAST(foundNodep, Iface)) {
-                    // Must be found as module name, and not hidden/ by normal symbol (foundp)
-                    AstIfaceRefDType* const newp
-                        = new AstIfaceRefDType{nodep->fileline(), "", nodep->name()};
-                    if (nodep->paramsp())
-                        newp->addParamsp(nodep->paramsp()->unlinkFrBackWithNext());
-                    newp->ifacep(defp);
-                    newp->user1u(nodep->user1u());
-                    UINFO(9, "    Resolved interface " << nodep << "  =>  " << defp);
-                    nodep->replaceWith(newp);
-                    VL_DO_DANGLING(pushDeletep(nodep), nodep);
-                    return;
-                }
+        if (m_statep->forPrimary()) {
+            if (AstIface* const defp = m_statep->findIfaceType(nodep, m_declp)) {
+                AstIfaceRefDType* const newp
+                    = new AstIfaceRefDType{nodep->fileline(), "", nodep->name()};
+                if (nodep->paramsp()) newp->addParamsp(nodep->paramsp()->unlinkFrBackWithNext());
+                newp->ifacep(defp);
+                newp->user1u(nodep->user1u());
+                UINFO(9, "    Resolved interface " << nodep << "  =>  " << defp);
+                nodep->replaceWith(newp);
+                VL_DO_DANGLING(pushDeletep(nodep), nodep);
+                return;
             }
         }
         iterateChildren(nodep);
@@ -4487,6 +4453,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
         VL_RESTORER_CLEAR(m_usedPins);
         VL_RESTORER_CLEAR(m_usedDefParamPins);
         UASSERT_OBJ(nodep->classp(), nodep, "ClassRef has unlinked class");
+        // A failed specialization (e.g. recursion limit) has no live symbol table.
+        if (nodep->classp()->dead() && V3Error::errorCount()) return;
         UASSERT_OBJ(m_statep->forPrimary() || !nodep->paramsp() || V3Error::errorCount(), nodep,
                     "class reference parameter not removed by V3Param");
         VL_RESTORER(m_pinSymp);
@@ -4722,7 +4690,9 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     = VN_CAST(nodep->lhsp(), ClassOrPackageRef)) {
                     if (AstNode* const classOrPackageNodep
                         = classOrPackageRefp->classOrPackageSkipp()) {
-                        m_ds.m_dotSymp = m_statep->getNodeSym(classOrPackageNodep);
+                        if (!m_ds.m_dotErr) {
+                            m_ds.m_dotSymp = m_statep->getNodeSym(classOrPackageNodep);
+                        }
                     }
                 }
                 UINFO(8, indent() << "iter.ldone " << m_ds.ascii() << " " << nodep);
@@ -5574,6 +5544,14 @@ class LinkDotResolveVisitor final : public VNVisitor {
         UINFO(9, indent() << m_ds.ascii());
         VL_RESTORER_CLEAR(m_usedPins);
         VL_RESTORER_CLEAR(m_usedDefParamPins);
+        // A failed specialization can retain its pins but has no live symbol table.
+        if (V3Error::errorCount()) {
+            const AstNodeModule* const modp = nodep->classOrPackageSkipp();
+            if (modp && modp->dead()) {
+                m_ds.m_dotErr = true;
+                return;
+            }
+        }
         UASSERT_OBJ(m_statep->forPrimary() || !nodep->paramsp(), nodep,
                     "class reference parameter not removed by V3Param");
 
@@ -6748,7 +6726,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
         }
     }
     void visit(AstClass* nodep) override {
-        if (nodep->user3SetOnce()) return;
+        if (nodep->dead() || nodep->user3SetOnce()) return;
         LINKDOT_VISIT_START();
         UINFO(5, indent() << "visit " << nodep);
         checkNoDot(nodep);

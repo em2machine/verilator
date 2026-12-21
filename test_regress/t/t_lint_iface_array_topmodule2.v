@@ -17,11 +17,20 @@ interface my_if #(
 
 endinterface
 
+interface plain_if #(
+    int N = 5
+);
+  logic [N-1:0] data;
+endinterface
+
 module t (
     input wire clk,
+    plain_if p[2],
     my_if.slave_mp in_if[2],
     my_if.master_mp out_if[2]
 );
+
+  if ($bits(p[1].data) != 5) $error("Wrong interface element width");
 
   assign out_if[0].valid = in_if[0].valid;
   assign out_if[0].data = in_if[0].data;
